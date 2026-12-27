@@ -297,11 +297,12 @@ func sendWithTrailer(t *testing.T, srv *httptest.Server, name, body string) int 
 // An upstream's cache headers never reach the MCP client (#811): the proxy's Cache-Control: no-store,
 // set before the relay runs, is the only one, on a success, a failure and a stream alike. The
 // upstream's Expires, Pragma, CDN-Cache-Control (RFC 9213) and Surrogate-Control are dropped too: a
-// cache that reads one of them could otherwise store the answer. Built like
-// TestAnUpstreamsStrictTransportSecurityNeverReachesTheClient.
-func TestAnUpstreamsCacheHeadersNeverReachTheClient(t *testing.T) {
+// cache that reads one of them could otherwise store the answer. Nor does its Clear-Site-Data
+// (#1175): from byward's origin it would clear byward's own cookies, which an upstream may neither
+// set nor clear (invariant 16). Built like TestAnUpstreamsStrictTransportSecurityNeverReachesTheClient.
+func TestAnUpstreamsCacheHeadersAndClearSiteDataNeverReachTheClient(t *testing.T) {
 	upstreams := map[string]string{"Cache-Control": "public, max-age=600", "Expires": "Thu, 01 Dec 2099 16:00:00 GMT",
-		"Pragma": "cache", "CDN-Cache-Control": "max-age=600", "Surrogate-Control": "max-age=600"}
+		"Pragma": "cache", "CDN-Cache-Control": "max-age=600", "Surrogate-Control": "max-age=600", "Clear-Site-Data": `"cookies", "storage"`}
 	for _, tc := range []struct {
 		name        string
 		status      int
@@ -1434,5 +1435,46 @@ func TestAnUpstreamsSetCookieOfTheProxysOwnCookieNeverReachesTheClient(t *testin
 				t.Fatalf("status %d, the client got Set-Cookie %q, want 200 and %q", w.Code, got, tc.want)
 			}
 		})
+	}
+}
+
+// #1175: a spelling with "_" of a header the proxy, the transport or MCP relies on never reaches
+// the upstream. Go keeps Mcp_Session_Id apart from Mcp-Session-Id, so session binding never reads
+// it, but an upstream that folds "_" into "-" (Python's wsgiref) would serve it as the session. The
+// "-" spellings, a header of the client's own with a "_", and an Mcp-Param- header whose parameter's
+// name has one (its "x-mcp-header", in any case), still reach it.
+func TestAnUnderscoreSpellingOfAHeaderTheProxyReliesOnNeverReachesTheUpstream(t *testing.T) {
+	up := fakeupstream.New()
+	t.Cleanup(up.Close)
+	r := httptest.NewRequest(http.MethodPost, "https://mcp.example.com/mcp", strings.NewReader("{}"))
+	forged := []string{"Mcp_Session_Id", "mcp_session_id", "Mcp-Session_Id", "Mcp_Method", "Mcp_Name", "Mcp_Protocol_Version",
+		"Mcp_Param_Region", "Mcp_Param-Region", "Mcp-Param_Region", "Last_Event_Id", "Transfer_Encoding", "Content_Length", "Content_Type",
+		"Accept_Encoding", "Access_Control_Request_Method", "X_Forwarded_Host", "Sec_Fetch_Site", "Proxy_Authorization"}
+	for _, h := range forged {
+		r.Header[h] = []string{"forged"}
+	}
+	kept := map[string]string{"Mcp-Session-Id": "the client's", "Mcp-Method": "tools/call", "X_Tenant_Hint": "the client's own",
+		"Mcp-Param-user_id": "42", "mcp-param-repo_name": "byward"}
+	for h, v := range kept {
+		r.Header[h] = []string{v}
+	}
+	relayTo(t, up, "/mcp").ServeHTTP(httptest.NewRecorder(), r)
+	got, ok := up.Last()
+	if !ok {
+		t.Fatal("nothing reached the upstream")
+	}
+	keptAs := map[string]bool{} // as the upstream reads them
+	for h := range kept {
+		keptAs[textproto.CanonicalMIMEHeaderKey(h)] = true
+	}
+	for k, v := range got.Header {
+		if strings.Contains(k, "_") && !keptAs[k] {
+			t.Errorf("%s = %q reached the upstream", k, v)
+		}
+	}
+	for h, v := range kept {
+		if vs := got.Header.Values(h); !slices.Equal(vs, []string{v}) {
+			t.Errorf("%s = %q at the upstream, want %q", h, vs, v)
+		}
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/byward-dev/byward/internal/config"
 	"github.com/byward-dev/byward/internal/envproxy"
 	"github.com/byward-dev/byward/internal/logging"
+	"github.com/byward-dev/byward/internal/mcpheader"
 	"github.com/byward-dev/byward/internal/shutdown"
 )
 
@@ -161,6 +162,9 @@ func New(log *slog.Logger, target *url.URL, opts ...Option) http.Handler {
 			// would come first, or alone after an informational response, and browsers keep only the
 			// first (RFC 6797 §8.1).
 			res.Header.Del("Strict-Transport-Security")
+			// Clear-Site-Data from byward's origin would clear byward's own cookies, which an upstream
+			// may neither set nor clear (#1111, #1175), and the rest of the origin's storage with them.
+			res.Header.Del("Clear-Site-Data")
 			// Caching is the proxy's too: every MCP endpoint answer is Cache-Control: no-store, set
 			// before the relay runs (#811). ReverseProxy adds the upstream's headers beside the
 			// proxy's, so an upstream's own would arrive with it, and a cache that reads Expires, a
@@ -420,12 +424,29 @@ func withoutAccessToken(raw string) string {
 	return strings.Join(kept, "&")
 }
 
+// strip removes from h every header the relay never passes on (builtIn), each of extra, and every
+// spelling with a "_" of a header the proxy, the transport or MCP relies on (underscoreSpelling).
 func strip(h http.Header, extra map[string]bool) {
 	for k := range h {
-		if n := config.CanonicalHeader(k); builtIn(n) || extra[n] {
+		if n := config.CanonicalHeader(k); builtIn(n) || extra[n] || underscoreSpelling(k, n) {
 			delete(h, k)
 		}
 	}
+}
+
+// underscoreSpelling reports whether k, a request header's name as sent, n folded, spells a header
+// the proxy, the transport or MCP relies on (config.ReliedOn) with a "_": Go keeps Mcp_Session_Id
+// apart from Mcp-Session-Id, so session binding never reads it, but an upstream that folds "_" into
+// "-" (Python's wsgiref, Rack) reads the two as one (#1175). A "_" after the Mcp-Param- prefix is the
+// parameter's own name (Mcp-Param-user_id, for "x-mcp-header": "user_id"): a token character an
+// intermediary passes on (2026-07-28 streamable-http), so only one within the prefix counts. The
+// first such prefix check, on a preflight's names, is in origin.paramHeaders.
+func underscoreSpelling(k, n string) bool {
+	if !strings.Contains(k, "_") || !config.ReliedOn(n) {
+		return false
+	}
+	p := mcpheader.MCPParamPrefix
+	return len(k) <= len(p) || !strings.EqualFold(k[:len(p)], p)
 }
 
 // stripOwnCookies removes each cookie ownCookie names from h's Cookie headers, keeping every other

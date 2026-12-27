@@ -97,6 +97,12 @@ What changed in each byward release, for the operators who run it. The format fo
   404, and defensively 405, method not found, invalid params or the 2026-07-28 version) drops the
   verdict, so the next request probes again; any other failure keeps it.
 
+- **A header the proxy relies on, spelled with `_`, never reaches the upstream, nor an upstream's `Clear-Site-Data` the client** ([#1199](https://github.com/byward-dev/byward/pull/1199), [#1175](https://github.com/byward-dev/byward/issues/1175)).
+  An upstream that folds `_` into `-`, such as Python's `wsgiref`, read `Mcp_Session_Id` as the
+  session ID, which byward's session binding never checked; the relay now drops every `_` spelling
+  of a header the proxy, the transport or MCP relies on. An upstream's `Clear-Site-Data` could clear
+  byward's own cookies in a browser-based client; it is now dropped.
+
 ### Security
 
 - **A symbolic link an isolated stdio process plants no longer moves the next process's rule** ([#1165](https://github.com/byward-dev/byward/issues/1165)).

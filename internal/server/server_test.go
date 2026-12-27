@@ -210,6 +210,11 @@ func TestAllowedHostsAccepted(t *testing.T) {
 }
 
 func TestBodyOverLimitIs413AndAtLimitPasses(t *testing.T) {
+	// The cases below are sized from the constant, so the documented limit is pinned as a literal
+	// here: an edit cannot quietly stretch the 8 MiB ADR-0018 §5 gives (#1176).
+	if MaxMCPBody != 8<<20 {
+		t.Fatalf("MaxMCPBody %d, want 8 MiB (ADR-0018 §5)", MaxMCPBody)
+	}
 	cases := []struct {
 		name    string
 		size    int
@@ -296,6 +301,8 @@ func TestOnlyStreamableHTTPMethodsReachTheUpstream(t *testing.T) {
 	}
 }
 
+// Each listener has the limits ADR-0018 §4 and docs/quality-lenses.md give, as literals, not the
+// constants New reads: an edit to a constant cannot quietly stretch a bound the docs promise (#1176).
 func TestNewConfiguresHardenedLimitsAndLoopbackBind(t *testing.T) {
 	cfg := loadConfig(t, "https://m.example/mcp")
 	s, err := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -303,11 +310,18 @@ func TestNewConfiguresHardenedLimitsAndLoopbackBind(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, srv := range map[string]*http.Server{"public": s.Public, "internal": s.Internal} {
-		for field, unset := range map[string]bool{"ReadHeaderTimeout": srv.ReadHeaderTimeout == 0, "ReadTimeout": srv.ReadTimeout == 0,
-			"IdleTimeout": srv.IdleTimeout == 0, "MaxHeaderBytes": srv.MaxHeaderBytes == 0} {
-			if unset {
-				t.Errorf("%s listener: %s is unset", name, field)
+		for field, d := range map[string]struct{ got, want time.Duration }{
+			"ReadHeaderTimeout": {srv.ReadHeaderTimeout, 10 * time.Second},
+			"ReadTimeout":       {srv.ReadTimeout, 30 * time.Second},
+			"IdleTimeout":       {srv.IdleTimeout, 120 * time.Second},
+			"WriteTimeout":      {srv.WriteTimeout, 0}, // 0 so streams run (ADR-0018 §4)
+		} {
+			if d.got != d.want {
+				t.Errorf("%s listener: %s %v, want %v", name, field, d.got, d.want)
 			}
+		}
+		if srv.MaxHeaderBytes != 64<<10 {
+			t.Errorf("%s listener: MaxHeaderBytes %d, want 64 KiB", name, srv.MaxHeaderBytes)
 		}
 	}
 	if s.Internal.Addr != "127.0.0.1:9090" {

@@ -290,7 +290,8 @@ func TestEachTrustLevelHasAPlainLabelAndUnknownIsNotVerified(t *testing.T) {
 	}
 }
 
-// Deny needs no delay: the clock is not advanced.
+// Deny needs no delay, and no confirmation box ticked: the clock is not advanced, and the form has
+// no confirm field (#1178).
 func TestDenyReturnsAccessDeniedToTheClientAtOnce(t *testing.T) {
 	e := newEnv(t)
 	res := e.answer(t, e.showConsent(t, nil), "deny", nil)
@@ -340,6 +341,122 @@ func TestAnEarlyAllowDoesNotStopTheUserFromDenying(t *testing.T) {
 	if loc, _ := url.Parse(res.Header.Get("Location")); res.StatusCode != http.StatusFound || loc.Query().Get("error") != "access_denied" {
 		t.Fatalf("deny after an early allow: %d %s", res.StatusCode, loc)
 	}
+}
+
+// #1178: Allow needs the page's confirmation box ticked, a second interaction away from Allow, so a
+// click that lands on Allow alone (the second half of a double click whose first half closed a page
+// over it) allows nothing, however long after the page was shown. The page is shown again with the
+// box unticked, and the user can still tick it and allow.
+func TestAnAllowWithoutTheConfirmationShowsThePageAgainHoweverLateItComes(t *testing.T) {
+	unticked := regexp.MustCompile(`<input type="checkbox" name="confirm" value="yes" required>`)
+	for _, tc := range []struct {
+		name    string
+		confirm []string // the confirm field as posted; nil: not posted, as a browser sends an unticked box
+		after   time.Duration
+		inQuery bool // confirm in the URL's query, not the posted form
+	}{
+		{"box not ticked, at once", nil, 0, false}, // the double click's timing: unconfirmed, not too soon
+		{"box not ticked, at the end of the delay", nil, ConsentDelay, false},
+		{"box not ticked, as the page expires", nil, FlowLifetime - time.Second, false},
+		{"an empty value", []string{""}, ConsentDelay, false},
+		{"another value", []string{"on"}, ConsentDelay, false},
+		{"the value in capitals", []string{"YES"}, ConsentDelay, false},
+		{"ticked in the query only", []string{"yes"}, ConsentDelay, true}, // the box is a form field
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.showConsent(t, nil)
+			e.now = e.now.Add(tc.after)
+			form := url.Values{"flow": {p.flow}, "action": {"allow"}}
+			if tc.confirm != nil && !tc.inQuery {
+				form["confirm"] = tc.confirm
+			}
+			req := e.formAnswer(p, form, nil)
+			if tc.inQuery {
+				req.URL.RawQuery = url.Values{"confirm": tc.confirm}.Encode()
+			}
+			res := e.send(t, req)
+			body, _ := io.ReadAll(res.Body)
+			if res.StatusCode != http.StatusOK || !strings.Contains(visibleText(string(body)), "To allow, first tick the box") || len(res.Cookies()) != 0 || res.Header.Get("Location") != "" {
+				t.Fatalf("allow without the confirmation: %d, cookies %v, Location %q, %s", res.StatusCode, res.Cookies(), res.Header.Get("Location"), body)
+			}
+			if !unticked.Match(body) || !strings.Contains(string(body), `<form method="post" action="/consent" autocomplete="off">`) {
+				t.Fatalf("the page shown again has no unticked confirmation box in a form that restores none: %s", body)
+			}
+			if len(e.idpOps) != 0 {
+				t.Fatalf("IdP contacted on an unconfirmed Allow: %v", e.idpOps)
+			}
+			e.noAuditEvent(t, "consent_granted") // no decision
+			e.oneAuditEvent(t, "authorization_refused", map[string]any{"reason": "unconfirmed", "client_id": clientID})
+			again := consentPage{flow: flowOf(t, string(body)), binding: p.binding}
+			e.now = e.now.Add(max(0, ConsentDelay-tc.after)) // past the delay, and the flow still live
+			if res := e.answer(t, again, "allow", nil); res.StatusCode != http.StatusSeeOther {
+				t.Fatalf("allow with the box ticked, from the page shown again: %d", res.StatusCode)
+			}
+			// The unconfirmed Allow recorded no answer: this one is the user's decision.
+			e.oneAuditEvent(t, "consent_granted", map[string]any{"client_id": clientID})
+		})
+	}
+}
+
+// Nothing on the consent page is a fragment target (#1178, ADR-0010 §7: nothing is auto-focused):
+// whoever builds the /authorize URL could append #confirm, or the id of a button, and the browser
+// would scroll to it and focus it, at a spot the attacker's window decides.
+// It reads the template's source, so every branch (a notice, a CIMD publisher, another site, a
+// remembered consent) is covered, not only the one a render shows.
+func TestTheConsentPageHasNoFragmentTarget(t *testing.T) {
+	target := regexp.MustCompile(`(?i)\sid\s*=|<a\s[^>]*\bname\s*=`)
+	if m := target.FindString(consentTemplate.Tree.Root.String()); m != "" {
+		t.Errorf("the consent page's template holds a fragment target: %q", m)
+	}
+}
+
+// Enter in the confirmation box presses the form's default button, action=review (#1178): no
+// answer, ticked or not. The page comes again with a notice, nothing is recorded, refused or sent to
+// the IdP, and the user can still deny (an answer recorded as Allow would make Deny a 409).
+func TestEnterInTheConfirmationBoxGivesNoAnswer(t *testing.T) {
+	for _, confirm := range []string{"", "yes"} {
+		t.Run("confirm="+confirm, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.showConsent(t, nil)
+			e.now = e.now.Add(ConsentDelay)
+			form := url.Values{"flow": {p.flow}, "action": {"review"}}
+			if confirm != "" {
+				form.Set("confirm", confirm)
+			}
+			res := e.send(t, e.formAnswer(p, form, nil))
+			body, _ := io.ReadAll(res.Body)
+			if res.StatusCode != http.StatusOK || !strings.Contains(visibleText(string(body)), "Choose Allow or Deny") || len(res.Cookies()) != 0 || res.Header.Get("Location") != "" {
+				t.Fatalf("review: %d, cookies %v, Location %q, %s", res.StatusCode, res.Cookies(), res.Header.Get("Location"), body)
+			}
+			if len(e.idpOps) != 0 {
+				t.Fatalf("IdP contacted on a review: %v", e.idpOps)
+			}
+			for _, name := range []string{"consent_granted", "consent_denied", "authorization_refused"} {
+				e.noAuditEvent(t, name)
+			}
+			again := consentPage{flow: flowOf(t, string(body)), binding: p.binding}
+			if loc, _ := url.Parse(e.answer(t, again, "deny", nil).Header.Get("Location")); loc == nil || loc.Query().Get("error") != "access_denied" {
+				t.Fatalf("deny after a review: %v, want access_denied", loc)
+			}
+		})
+	}
+}
+
+// An Allow without the box after a Deny is a different answer to an answered request: 409, as a
+// ticked one gets, not the page again.
+func TestAnUnconfirmedAllowAfterADenyIsAlreadyAnswered(t *testing.T) {
+	e := newEnv(t)
+	p := e.showConsent(t, nil)
+	e.now = e.now.Add(ConsentDelay)
+	if res := e.answer(t, p, "deny", nil); res.StatusCode != http.StatusFound {
+		t.Fatalf("deny: %d", res.StatusCode)
+	}
+	res := e.send(t, e.formAnswer(p, url.Values{"flow": {p.flow}, "action": {"allow"}}, nil))
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("unconfirmed allow after a deny: %d, want 409", res.StatusCode)
+	}
+	e.oneAuditEvent(t, "authorization_refused", map[string]any{"reason": "answered"})
 }
 
 func TestAllowSendsTheUserToTheIdPAndAudits(t *testing.T) {
@@ -750,7 +867,7 @@ func TestConsentRejectsAnUnreadableAnswer(t *testing.T) {
 // A flow that expires between its opening and the answer's record is refused as expired, not as a
 // proxy failure: the flow opens on the consent box's clock, the answer is recorded at a later reading.
 func TestAnAnswerAsItsFlowExpiresIsRefusedAsExpired(t *testing.T) {
-	for _, action := range []string{"allow", "deny"} {
+	for _, action := range []string{"allow", "deny", actionReview} {
 		t.Run(action, func(t *testing.T) {
 			var e *env
 			var skew time.Duration // the broker's clock ahead of the consent box's

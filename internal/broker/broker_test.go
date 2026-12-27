@@ -29,6 +29,7 @@ import (
 	"github.com/byward-dev/byward/internal/logging"
 	"github.com/byward-dev/byward/internal/registration"
 	"github.com/byward-dev/byward/internal/store"
+	"github.com/byward-dev/byward/internal/testutil/clientsim"
 	"github.com/byward-dev/byward/internal/testutil/fakeidp"
 	"github.com/byward-dev/byward/internal/testutil/logsink"
 	"github.com/byward-dev/byward/internal/testutil/memstore"
@@ -372,7 +373,8 @@ func (e *env) showConsent(t *testing.T, extra url.Values) consentPage {
 	return consentPage{flow: html.UnescapeString(string(m[1])), binding: cookies[0], body: string(body), requestID: res.Header.Get("X-Request-Id")}
 }
 
-// answer posts the consent form as the browser would: our Origin, same-origin, the binding cookie.
+// answer posts the consent form as the browser would: our Origin, same-origin, the binding cookie,
+// and for Allow the confirmation box ticked, as a user must (formAnswer sends a form as given).
 // headers replaces request headers; an empty value removes one.
 func (e *env) answer(t *testing.T, p consentPage, action string, headers http.Header) *http.Response {
 	t.Helper()
@@ -381,7 +383,12 @@ func (e *env) answer(t *testing.T, p consentPage, action string, headers http.He
 
 // answerRequest is the consent page's form post of action, as answer sends it.
 func (e *env) answerRequest(p consentPage, action string, headers http.Header) *http.Request {
-	r, _ := http.NewRequest("POST", e.srv.URL+"/consent", strings.NewReader(url.Values{"flow": {p.flow}, "action": {action}}.Encode()))
+	return e.formAnswer(p, clientsim.ConsentForm(p.flow, action), headers)
+}
+
+// formAnswer is answerRequest's request with form as given, unsent.
+func (e *env) formAnswer(p consentPage, form url.Values, headers http.Header) *http.Request {
+	r, _ := http.NewRequest("POST", e.srv.URL+"/consent", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Origin", issuer)
 	r.Header.Set("Sec-Fetch-Site", "same-origin")

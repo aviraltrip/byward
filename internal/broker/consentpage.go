@@ -43,7 +43,7 @@ type consentView struct {
 	ContinueURL string
 }
 
-func (b *Broker) renderConsent(w http.ResponseWriter, r *http.Request, status int, client registration.Client, l login, sealed, notice string) {
+func (b *Broker) renderConsent(w http.ResponseWriter, r *http.Request, client registration.Client, l login, sealed, notice string) {
 	res, ok := b.loginResource(l)
 	if !ok {
 		b.refuseAuthorization(r, audit.Event{Reason: "invalid_target", ClientID: l.ClientID})
@@ -63,7 +63,7 @@ func (b *Broker) renderConsent(w http.ResponseWriter, r *http.Request, status in
 	}
 	v.Raw = requestedScopes(l.Scopes, b.cfg.IdPScopes)
 	pageHeaders(w)
-	w.WriteHeader(status)
+	w.WriteHeader(http.StatusOK)
 	_ = consentTemplate.Execute(w, v)
 }
 
@@ -239,9 +239,11 @@ var consentTemplate = template.Must(template.New("consent").Parse(`<!doctype htm
 {{if .OtherSite}}<p class="warning"><strong>This app returns to {{.ReturnsTo}}, which is not part of {{.PublishedBy}}.</strong> Only allow this if you expected that.</p>{{end}}
 {{if .Loopback}}<p class="warning"><strong>Only allow this if you just started connecting from an app on this computer.</strong> Any app on this computer could have opened this page.</p>{{end}}
 <details><summary>Technical details</summary><p>Requested permissions:</p><ul>{{range .Raw}}<li><code>{{.}}</code></li>{{end}}</ul></details>
-<form method="post" action="{{.ContinueURL}}">
+<form method="post" action="{{.ContinueURL}}" autocomplete="off">
 <input type="hidden" name="flow" value="{{.Flow}}">
-<div class="actions"><button type="submit" name="action" value="deny">Deny</button><button type="submit" name="action" value="allow">Allow</button></div>
+{{/* The form's default button, which Enter in the box presses (implicit submission): the page again, never Deny (consent.go actionReview, #1178). */}}<button type="submit" name="action" value="review" formnovalidate hidden aria-hidden="true" tabindex="-1"></button>
+{{/* The box sits inside its label, with no id: an id is a fragment target, and /authorize?…#confirm would scroll to the box and focus it (ADR-0010 §7: nothing on the page is auto-focused). */}}<label class="confirm"><input type="checkbox" name="confirm" value="yes" required><span>I want to allow {{.Client}} to use {{.Upstream}} as me</span></label>
+<div class="actions"><button type="submit" name="action" value="deny" formnovalidate>Deny</button><button type="submit" name="action" value="allow">Allow</button></div>
 </form>
 <p class="next">If you allow, you'll sign in with {{.IdP}} next.</p>
 <footer>{{if .Operator}}Run by {{.Operator}}. {{end}}Reference: <code>{{.RequestID}}</code></footer>

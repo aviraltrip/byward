@@ -114,6 +114,21 @@ fails at startup if a read takes 10 seconds or more (the first sync's bound, as 
 otherwise starts and then refuses every access token once the list is 30 seconds old. Both fail
 closed: speed up the database, or its network path, before upgrading.
 
+## v0.10: schema migration
+
+No breaking change. SQLite goes from schema v11 to v12, and PostgreSQL from v8 to v9, on first
+start: both add the column `redeemed` to `grants`, so the cap on a user's grants counts sign-ins
+whose code was never redeemed apart (#1179). Every grant from before counts as redeemed. Back up the
+store first (step 2): a rollback to v0.9 needs that backup.
+
+**With PostgreSQL, stop every v0.9 replica before the first v0.10 replica starts: no rolling
+upgrade to v0.10.** A v0.10 replica stores a new sign-in as unredeemed, and a v0.9 replica that
+then redeems its code extends the grant without marking it redeemed. The grant stays in the
+unredeemed pool, so 20 sign-ins its user starts afterwards, which a third-party page can start
+silently, end it: the user is signed out of a session in use. The replicas' downtime is one restart.
+With the Helm chart on PostgreSQL, which rolls its replicas, scale the release to zero first
+(`kubectl -n mcp scale deployment/byward --replicas=0`), then `helm upgrade`.
+
 ## v0.9.1: an http:// OTLP endpoint that asks for TLS stops startup
 
 With tracing on (`OTEL_TRACES_EXPORTER=otlp`), an `http://` endpoint in `OTEL_EXPORTER_OTLP_ENDPOINT`

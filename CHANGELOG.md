@@ -56,6 +56,16 @@ What changed in each byward release, for the operators who run it. The format fo
   The start line `stdio upstream processes are isolated with Landlock (ABI N)` now goes on to name
   the metadata, so a log search for the whole old line no longer matches.
 
+### Fixed
+
+- **A parked gateway call resumes only at the gateway resource that parked it** ([#1185](https://github.com/byward-dev/byward/pull/1185), [#1167](https://github.com/byward-dev/byward/issues/1167)).
+  With PostgreSQL and two or more gateway resources, a caller could resume a call parked at one
+  resource through another with that resource's token, so the call went on at the first resource's
+  upstream after its tool permissions had withdrawn it. The `requestState` and the store relay's
+  rows now name the resource; another resource's state gets `-32602` with reason `unreadable`.
+  While replicas are upgraded, a call parked by v0.9 gets the same answer, and one whose answer
+  reaches a v0.9 replica ends with its upstream unavailable; either way its client calls again.
+
 ## [0.9.1] - 2026-12-26
 
 ### Breaking

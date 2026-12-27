@@ -34,25 +34,14 @@ func TestAGatewayCallParkedOnAnElicitationHoldsItsSlotUntilItEnds(t *testing.T) 
 	readAnswer(t, e.modern(access, "tools/list", ""))
 	call := func(extra map[string]any) map[string]any {
 		t.Helper()
-		w := e.modern(access, "tools/call", "b_y", func(params map[string]any) {
+		return answerMap(t, e.modern(access, "tools/call", "b_y", func(params map[string]any) {
 			params["_meta"].(map[string]any)["io.modelcontextprotocol/clientCapabilities"] = map[string]any{"elicitation": map[string]any{}}
 			maps.Copy(params, extra)
-		})
-		var out map[string]any
-		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
-			t.Fatalf("answer %d %s", w.Code, w.Body)
-		}
-		return out
+		}))
 	}
 	park := func() string {
 		t.Helper()
-		out := call(nil)
-		res, _ := out["result"].(map[string]any)
-		state, _ := res["requestState"].(string)
-		if res["resultType"] != "input_required" || !strings.HasPrefix(state, "byw_rs_") {
-			t.Fatalf("b_y answered %v, want input_required with byward's requestState", out)
-		}
-		return state
+		return parkedState(t, call(nil))
 	}
 	inFlight := func(n string) {
 		t.Helper()
@@ -218,17 +207,9 @@ func TestAParkedCallsAnswerNeedsNoInFlightSlotOfItsOwn(t *testing.T) {
 		r.Header.Set("Mcp-Name", "b_y")
 		w := httptest.NewRecorder()
 		g.ServeHTTP(w, r)
-		var out map[string]any
-		if json.Unmarshal(w.Body.Bytes(), &out) != nil {
-			t.Fatalf("answer %d %s", w.Code, w.Body)
-		}
-		return out
+		return answerMap(t, w)
 	}
-	res, _ := call("")["result"].(map[string]any)
-	state, _ := res["requestState"].(string)
-	if res["resultType"] != "input_required" {
-		t.Fatalf("b_y answered %v, want input_required", res)
-	}
+	state := parkedState(t, call(""))
 	out := call(`,"requestState":"` + state + `","inputResponses":{"elicitation":{"action":"decline"}}`)
 	if b, _ := json.Marshal(out); !strings.Contains(string(b), `\"action\":\"decline\"`) {
 		t.Errorf("the answer with the upstream's one slot held by its call answered %s, want the call's result holding the answer", b)

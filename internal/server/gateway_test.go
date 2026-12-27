@@ -116,6 +116,12 @@ func (e *severalEnv) modern(bearer, method, name string, edit ...func(params map
 // caps is not nil. Each edit then changes the params, _meta included.
 func (e *severalEnv) modernWith(bearer, method string, caps, params map[string]any, edit ...func(params map[string]any)) *httptest.ResponseRecorder {
 	e.t.Helper()
+	return e.modernAt(gatewayResource, bearer, method, caps, params, edit...)
+}
+
+// modernAt is modernWith at the resource res.
+func (e *severalEnv) modernAt(res, bearer, method string, caps, params map[string]any, edit ...func(params map[string]any)) *httptest.ResponseRecorder {
+	e.t.Helper()
 	meta := map[string]any{"io.modelcontextprotocol/protocolVersion": gateway.Version}
 	if caps != nil {
 		meta["io.modelcontextprotocol/clientCapabilities"] = caps
@@ -136,7 +142,7 @@ func (e *severalEnv) modernWith(bearer, method string, caps, params map[string]a
 		ed(p)
 	}
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 7, "method": method, "params": p})
-	return e.rpcWith(gatewayResource, h, string(body))
+	return e.rpcWith(res, h, string(body))
 }
 
 // rpcAnswer is a JSON-RPC answer as the tests read it.
@@ -171,6 +177,28 @@ func readAnswer(t *testing.T, w *httptest.ResponseRecorder) rpcAnswer {
 		t.Fatalf("answer %d %s", w.Code, w.Body)
 	}
 	return a
+}
+
+// answerMap is w's JSON-RPC answer as a map, the test failing on another status or an unreadable body.
+func answerMap(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var out map[string]any
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+		t.Fatalf("answer %d %s", w.Code, w.Body)
+	}
+	return out
+}
+
+// parkedState is the requestState of out, a call's answer, the test failing unless the call parked:
+// input_required, with byward's requestState.
+func parkedState(t *testing.T, out map[string]any) string {
+	t.Helper()
+	res, _ := out["result"].(map[string]any)
+	state, _ := res["requestState"].(string)
+	if res["resultType"] != "input_required" || !strings.HasPrefix(state, "byw_rs_") {
+		t.Fatalf("the call answered %v, want input_required with byward's requestState", out)
+	}
+	return state
 }
 
 func (a rpcAnswer) toolNames() []string {

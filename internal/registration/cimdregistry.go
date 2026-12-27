@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,7 +14,9 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/byward-dev/byward/internal/idp"
+	"github.com/byward-dev/byward/internal/ratelimit"
 	"github.com/byward-dev/byward/internal/ssrfguard"
+	"golang.org/x/net/publicsuffix"
 )
 
 // ErrUnavailable means a client's metadata, or the keys at its jwks_uri, could not be fetched for
@@ -54,9 +57,12 @@ const (
 	MaxCIMDStale = 24 * time.Hour
 	// MinCIMDRetry is the shortest interval between fetch attempts for one URL.
 	MinCIMDRetry = 10 * time.Second
-	// MaxCIMDEntries bounds the cache; MaxCIMDInFlight the concurrent fetches.
-	MaxCIMDEntries  = 1000
-	MaxCIMDInFlight = 16
+	// MaxCIMDEntries bounds the cache; MaxCIMDInFlight the concurrent fetches, and
+	// MaxCIMDInFlightPerHost those from one site (fetchSite), so that one slow host, or the
+	// subdomains wildcard DNS gives it for free, cannot hold every fetch slot (#1173).
+	MaxCIMDEntries         = 1000
+	MaxCIMDInFlight        = 16
+	MaxCIMDInFlightPerHost = 2
 )
 
 // Fetch outcomes, for metrics (fixed values).
@@ -66,7 +72,7 @@ const (
 	FetchRefused     = "refused"     // the guard refused the address, or another 4xx, a redirect or an oversize body
 	FetchUnavailable = "unavailable" // network trouble, a timeout, a 5xx, 408 or 429
 	FetchRateLimited = "rate_limited"
-	FetchBusy        = "busy" // MaxCIMDInFlight fetches already running
+	FetchBusy        = "busy" // MaxCIMDInFlight fetches already running, or MaxCIMDInFlightPerHost from the host
 )
 
 // MetadataFetcher fetches a client-supplied URL through the SSRF guard (ssrfguard.Fetcher).
@@ -94,12 +100,12 @@ type CIMDConfig struct {
 type CIMDRegistry struct {
 	cfg              CIMDConfig
 	trusted, allowed map[string]bool
-	slots            chan struct{}
 
 	mu       sync.Mutex
 	entries  map[string]*cimdEntry
 	attempts map[string]attempt // last fetch attempt per URL, for URLs with no valid copy
 	inflight map[string]*cimdCall
+	fetching map[string]int // fetches running per site (fetchSite), at most MaxCIMDInFlightPerHost each
 }
 
 type cimdEntry struct {
@@ -135,9 +141,20 @@ func NewCIMDRegistry(c CIMDConfig) *CIMDRegistry {
 		}
 		return m
 	}
-	return &CIMDRegistry{cfg: c, trusted: set(c.TrustedHosts), allowed: set(c.AllowedHosts), slots: make(chan struct{}, MaxCIMDInFlight),
-		entries: map[string]*cimdEntry{}, attempts: map[string]attempt{}, inflight: map[string]*cimdCall{}}
+	return &CIMDRegistry{cfg: c, trusted: set(c.TrustedHosts), allowed: set(c.AllowedHosts),
+		entries: map[string]*cimdEntry{}, attempts: map[string]attempt{}, inflight: map[string]*cimdCall{}, fetching: map[string]int{}}
 }
+
+type withoutFetchKey struct{}
+
+// WithoutFetch is ctx for a lookup that must not fetch a document: a CIMD client is then answered
+// only from a copy the registry holds, fresh or stale, and is otherwise ErrUnavailable. A throttled
+// /authorize resolves its client this way, so the rate limit also bounds the fetches (#1173).
+func WithoutFetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutFetchKey{}, true)
+}
+
+func fetchAllowed(ctx context.Context) bool { return ctx.Value(withoutFetchKey{}) == nil }
 
 // Client returns the client for a CIMD URL: from the cache while fresh, otherwise fetched once
 // however many requests ask at the same time. An unacceptable URL, host or document wraps
@@ -164,6 +181,13 @@ func (r *CIMDRegistry) Client(ctx context.Context, id string) (Client, error) {
 		r.mu.Unlock()
 		return e.client, nil
 	}
+	if !fetchAllowed(ctx) {
+		r.mu.Unlock()
+		if c := stale(e, now); c != nil {
+			return c, nil
+		}
+		return nil, fmt.Errorf("%w: no copy of %s's client metadata is held", ErrUnavailable, host)
+	}
 	if call := r.inflight[id]; call != nil {
 		call.waiters++
 		r.mu.Unlock()
@@ -185,6 +209,18 @@ func (r *CIMDRegistry) Client(ctx context.Context, id string) (Client, error) {
 		}
 		return nil, fmt.Errorf("%w: fetch attempts for %s are rate-limited", ErrUnavailable, host)
 	}
+	// A busy answer records no attempt: the URL is fetched as soon as a slot frees, not locked out
+	// for MinCIMDRetry by a lookup that never fetched (#1173).
+	site := fetchSite(host)
+	if r.total() >= MaxCIMDInFlight || r.fetching[site] >= MaxCIMDInFlightPerHost {
+		r.mu.Unlock()
+		r.cfg.Observe(FetchBusy)
+		if c := stale(e, now); c != nil {
+			return c, nil
+		}
+		return nil, fmt.Errorf("%w: too many client metadata fetches in flight", ErrUnavailable)
+	}
+	r.fetching[site]++
 	call := &cimdCall{done: make(chan struct{})}
 	r.inflight[id] = call
 	if e != nil {
@@ -198,14 +234,14 @@ func (r *CIMDRegistry) Client(ctx context.Context, id string) (Client, error) {
 	// The fetch runs on its own, detached from cancellation, and the leader waits for it like any
 	// other caller: a leader whose request ends leaves at once, and the shared fetch still finishes
 	// for the others (as idp.KeySet and downstream do).
-	go r.lead(context.WithoutCancel(ctx), call, id, host, now)
+	go r.lead(context.WithoutCancel(ctx), call, id, host, site, now)
 	return wait(ctx, call)
 }
 
 // lead runs the shared fetch for call and releases its waiters. No HTTP handler's recover protects
 // this goroutine, so a panic while fetching or parsing becomes a fetch error instead of ending the
 // process.
-func (r *CIMDRegistry) lead(ctx context.Context, call *cimdCall, id, host string, now time.Time) {
+func (r *CIMDRegistry) lead(ctx context.Context, call *cimdCall, id, host, site string, now time.Time) {
 	defer func() {
 		if p := recover(); p != nil {
 			// A transient failure like any other: a copy inside the stale window still serves.
@@ -213,6 +249,9 @@ func (r *CIMDRegistry) lead(ctx context.Context, call *cimdCall, id, host string
 		}
 		r.mu.Lock()
 		delete(r.inflight, id)
+		if r.fetching[site]--; r.fetching[site] == 0 {
+			delete(r.fetching, site)
+		}
 		r.mu.Unlock()
 		close(call.done)
 	}()
@@ -242,13 +281,6 @@ func stale(e *cimdEntry, now time.Time) *cimdClient {
 // (refused, another 4xx, too large, invalid) drops any cached copy; a transient one (ssrfguard.Transient)
 // keeps it (§6.1-6.2).
 func (r *CIMDRegistry) fetch(ctx context.Context, id, host string, now time.Time) (*cimdClient, error) {
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	default:
-		r.cfg.Observe(FetchBusy)
-		return r.staleOr(id, now, fmt.Errorf("%w: too many client metadata fetches in flight", ErrUnavailable))
-	}
 	res, err := r.cfg.Fetch.Get(ctx, id, MaxCIMDDocBytes)
 	if err != nil {
 		if ssrfguard.Transient(err) {
@@ -295,6 +327,31 @@ func (r *CIMDRegistry) drop(id string, err error) error {
 	a.err = err
 	r.attempts[id] = a
 	return err
+}
+
+// fetchSite is the key of a CIMD host's per-site fetch cap: its registrable domain, so a.slow.example
+// and b.slow.example share one cap while x.co.uk and y.co.uk do not. It follows the broker's consent
+// page (site, consentpage.go). An IP address is keyed by the address dialled, not by its spelling, as
+// a per-address rate limit is (ratelimit.Key): [::ffff:1.1.1.1] is dialled as 1.1.1.1, and an IPv6
+// sender holds its whole /64. A public suffix or a single label, which EffectiveTLDPlusOne refuses,
+// is its own key.
+func fetchSite(host string) string {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ratelimit.Key(host)
+	}
+	if s, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
+		return s
+	}
+	return host
+}
+
+// total is the number of fetches running. Callers hold r.mu.
+func (r *CIMDRegistry) total() int {
+	n := 0
+	for _, c := range r.fetching {
+		n += c
+	}
+	return n
 }
 
 // evictOne removes the entry that expires first. Callers hold r.mu.

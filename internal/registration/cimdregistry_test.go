@@ -31,6 +31,7 @@ type fakeFetch struct {
 	calls   atomic.Int32
 	max     atomic.Int64  // the size limit of the last fetch
 	gate    chan struct{} // when set, every fetch waits for it
+	gated   string        // when set, only the fetches of URLs with this prefix wait for gate
 }
 
 type reply struct {
@@ -42,7 +43,7 @@ type reply struct {
 func (f *fakeFetch) Get(ctx context.Context, url string, maxBytes int64) (*ssrfguard.Response, error) {
 	f.calls.Add(1)
 	f.max.Store(maxBytes)
-	if f.gate != nil {
+	if f.gate != nil && strings.HasPrefix(url, f.gated) {
 		select {
 		case <-f.gate:
 			if err := ctx.Err(); err != nil { // a cancelled fetch always loses, not at random
@@ -444,7 +445,7 @@ func TestWaitersGetTheFetchOutcomeOrGiveUp(t *testing.T) {
 // No more than MaxCIMDInFlight fetches run at once; the next one is busy (unavailable) at once.
 func TestFetchesInFlightAreCapped(t *testing.T) {
 	f := &fakeFetch{replies: map[string][]reply{}, gate: make(chan struct{})}
-	ids := docIDs(f, MaxCIMDInFlight+1, "")
+	ids := docIDsAt(f, MaxCIMDInFlight+1, "", "https://h%d.example/c.json") // one per host: the global cap, not the host's
 	r, outcomes := newObservedReg(f, newClock())
 	var wg sync.WaitGroup
 	for _, id := range ids[:MaxCIMDInFlight] {
@@ -455,8 +456,174 @@ func TestFetchesInFlightAreCapped(t *testing.T) {
 	_, err := r.Client(context.Background(), ids[MaxCIMDInFlight])
 	close(f.gate)
 	wg.Wait()
-	if !errors.Is(err, ErrUnavailable) || f.calls.Load() != MaxCIMDInFlight || !slices.Contains(outcomes(), FetchBusy) {
+	if !errors.Is(err, ErrUnavailable) || f.calls.Load() != 16 || !slices.Contains(outcomes(), FetchBusy) { // the documented cap
 		t.Fatalf("err = %v, fetches = %d, outcomes %v", err, f.calls.Load(), outcomes())
+	}
+}
+
+// One slow host holds at most MaxCIMDInFlightPerHost fetch slots: its further lookups are busy
+// without a fetch, and another host's client still resolves (#1173). Before the cap, one host's
+// distinct URLs could hold all MaxCIMDInFlight slots.
+func TestOneSlowHostHoldsAtMostItsShareOfTheFetchSlots(t *testing.T) {
+	const slow = "https://slow.example/"
+	f := &fakeFetch{replies: map[string][]reply{}, gate: make(chan struct{}), gated: slow}
+	ids := docIDsAt(f, MaxCIMDInFlight, "", slow+"c%d.json")
+	other := docIDsAt(f, 1, "", "https://other.example/c%d.json")[0]
+	r, outcomes := newObservedReg(f, newClock())
+	var wg sync.WaitGroup
+	for _, id := range ids[:MaxCIMDInFlightPerHost] {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = r.Client(context.Background(), id) }()
+	}
+	waitForFetches(t, f, MaxCIMDInFlightPerHost)
+	for _, id := range ids[MaxCIMDInFlightPerHost:] {
+		if _, err := r.Client(context.Background(), id); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: err = %v, want busy (ErrUnavailable)", id, err)
+		}
+	}
+	cl, err := r.Client(context.Background(), other)
+	busy := slices.Contains(outcomes(), FetchBusy)
+	calls := f.calls.Load()
+	close(f.gate)
+	wg.Wait()
+	if err != nil || cl.ID() != other {
+		t.Fatalf("the other host's client: %v, %v; want it resolved while the slow host is fetching", cl, err)
+	}
+	if calls != 3 || !busy { // the documented cap (outbound-connections.md): 2 per site
+		t.Fatalf("%d fetches, busy seen %v; want 2 from the slow host and 1 from the other, and busy outcomes", calls, busy)
+	}
+}
+
+// The per-host cap is per site: subdomains of one registrable domain share it, and two
+// registrable domains under one multi-label public suffix do not (#1173).
+func TestTheFetchCapIsSharedBySubdomainsOfOneSite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		busy, other string // the first fills the cap, the second's host shares it or not
+		shared      bool
+	}{
+		"subdomains share one cap":        {busy: "https://a%d.slow.example/c.json", other: "https://b.slow.example/c.json", shared: true},
+		"the bare domain shares it too":   {busy: "https://a%d.slow.example/c.json", other: "https://slow.example/c.json", shared: true},
+		"under a multi-label suffix":      {busy: "https://a%d.x.co.uk/c.json", other: "https://y.co.uk/c.json"},
+		"another domain has its own":      {busy: "https://a%d.slow.example/c.json", other: "https://fast.example/c.json"},
+		"an IP address is its own site":   {busy: "https://203.0.113.7/c%d.json", other: "https://198.51.113.7/c.json"}, // EffectiveTLDPlusOne refuses both; neither is "113.7"
+		"a public suffix is its own site": {busy: "https://github.io/c%d.json", other: "https://co.uk/c.json"},
+		// An IP address is keyed by the address dialled, not its spelling: an IPv4-mapped IPv6 address
+		// is dialled as the IPv4 one, and an IPv6 address shares its /64 (ratelimit.Key).
+		"an IPv6 address spelt another way":     {busy: "https://[2001:db8::1]/c%d.json", other: "https://[2001:db8:0::1]/c.json", shared: true},
+		"an IPv6 address with leading zeros":    {busy: "https://[2001:db8::1]/c%d.json", other: "https://[2001:0db8::1]/c.json", shared: true},
+		"an IPv6 address in the same /64":       {busy: "https://[2001:db8::1]/c%d.json", other: "https://[2001:db8::2]/c.json", shared: true},
+		"an IPv6 address in another /64":        {busy: "https://[2001:db8::1]/c%d.json", other: "https://[2001:db8:0:1::1]/c.json"},
+		"an IPv4-mapped address":                {busy: "https://203.0.113.7/c%d.json", other: "https://[::ffff:203.0.113.7]/c.json", shared: true},
+		"an IPv4-mapped address in full":        {busy: "https://203.0.113.7/c%d.json", other: "https://[0:0:0:0:0:ffff:cb00:7107]/c.json", shared: true},
+		"an IPv4-mapped address in hex":         {busy: "https://[::ffff:cb00:7107]/c%d.json", other: "https://203.0.113.7/c.json", shared: true},
+		"an IPv4-mapped address spelt two ways": {busy: "https://[::ffff:203.0.113.7]/c%d.json", other: "https://[::ffff:cb00:7107]/c.json", shared: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeFetch{replies: map[string][]reply{}, gate: make(chan struct{})}
+			ids := docIDsAt(f, MaxCIMDInFlightPerHost, "", tc.busy)
+			other := tc.other
+			f.replies[other] = []reply{{body: doc(map[string]any{"client_id": other})}}
+			r := newReg(f, newClock(), nil, nil)
+			var wg sync.WaitGroup
+			for _, id := range ids {
+				wg.Add(1)
+				go func() { defer wg.Done(); _, _ = r.Client(context.Background(), id) }()
+			}
+			waitForFetches(t, f, MaxCIMDInFlightPerHost)
+			done := make(chan error, 1)
+			go func() { _, err := r.Client(context.Background(), other); done <- err }()
+			var err error
+			if tc.shared {
+				err = <-done // busy at once, with no fetch
+			} else {
+				waitForFetches(t, f, MaxCIMDInFlightPerHost+1) // its own cap: it fetches
+			}
+			calls := f.calls.Load()
+			close(f.gate)
+			wg.Wait()
+			if !tc.shared {
+				err = <-done
+			}
+			if tc.shared != errors.Is(err, ErrUnavailable) || tc.shared != (calls == MaxCIMDInFlightPerHost) {
+				t.Fatalf("%s: err %v after %d fetches; want shared cap %v", other, err, calls, tc.shared)
+			}
+		})
+	}
+}
+
+// A lookup answered busy never fetched, so it records no attempt: once a slot frees, the next
+// lookup fetches at once instead of being rate-limited for MinCIMDRetry (#1173).
+func TestABusyLookupDoesNotLockTheURLOut(t *testing.T) {
+	f := &fakeFetch{replies: map[string][]reply{}, gate: make(chan struct{})}
+	ids := docIDs(f, MaxCIMDInFlightPerHost+1, "")
+	r := newReg(f, newClock(), nil, nil) // the clock never moves: any recorded attempt would gate the retry
+	var wg sync.WaitGroup
+	for _, id := range ids[:MaxCIMDInFlightPerHost] {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, _ = r.Client(context.Background(), id) }()
+	}
+	waitForFetches(t, f, MaxCIMDInFlightPerHost)
+	late := ids[MaxCIMDInFlightPerHost]
+	if _, err := r.Client(context.Background(), late); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want busy", err)
+	}
+	close(f.gate)
+	wg.Wait()
+	idle(t, r)
+	if cl, err := r.Client(context.Background(), late); err != nil || cl.ID() != late {
+		t.Fatalf("after the slots freed: %v, %v; want the client fetched, not rate-limited", cl, err)
+	}
+	if n := f.calls.Load(); n != MaxCIMDInFlightPerHost+1 {
+		t.Fatalf("%d fetches, want %d: the busy lookup fetches nothing, the retry once", n, MaxCIMDInFlightPerHost+1)
+	}
+}
+
+// A lookup under WithoutFetch is answered from a copy the registry holds, fresh or stale, and
+// otherwise is ErrUnavailable with no fetch and no attempt recorded (#1173).
+func TestALookupWithoutFetchUsesOnlyAHeldCopy(t *testing.T) {
+	f := &fakeFetch{replies: map[string][]reply{}}
+	ids := docIDs(f, 2, "max-age=60")
+	held, unheld := ids[0], ids[1]
+	c := newClock()
+	r := newReg(f, c, nil, nil)
+	if _, err := r.Client(context.Background(), held); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct { // in order: the clock only moves forward
+		name  string
+		after time.Duration
+	}{{"fresh", 0}, {"stale", time.Minute + MinCIMDRetry}} {
+		c.Advance(step.after)
+		if cl, err := r.Client(WithoutFetch(context.Background()), held); err != nil || cl.ID() != held {
+			t.Errorf("%s copy: %v, %v; want it served", step.name, cl, err)
+		}
+	}
+	if _, err := r.Client(WithoutFetch(context.Background()), unheld); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("no copy: err = %v, want ErrUnavailable", err)
+	}
+	if n := f.calls.Load(); n != 1 {
+		t.Fatalf("%d fetches, want only the first lookup's", n)
+	}
+	if cl, err := r.Client(context.Background(), unheld); err != nil || cl.ID() != unheld {
+		t.Fatalf("an ordinary lookup after it: %v, %v; want it fetched, not rate-limited", cl, err)
+	}
+}
+
+// A lookup under WithoutFetch never waits on a fetch already running for its URL: with no copy held
+// it is ErrUnavailable at once, so a throttled /authorize answers without waiting on the document
+// host (#1173).
+func TestALookupWithoutFetchDoesNotWaitOnAFetchInFlight(t *testing.T) {
+	r, f, open := gated(t, ok(""))
+	done := make(chan error, 1)
+	go func() { _, err := r.Client(context.Background(), cimdID); done <- err }()
+	waitForFetches(t, f, 1)
+	_, err := r.Client(WithoutFetch(context.Background()), cimdID) // the gate is still shut
+	open()
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v while the fetch is in flight; want ErrUnavailable at once", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("the ordinary lookup: %v", err)
 	}
 }
 
@@ -552,7 +719,7 @@ func TestTheSharedFetchOutlivesTheRequestThatStartedIt(t *testing.T) {
 // When every fetch slot is busy, a client with a copy inside the stale window keeps working.
 func TestABusyRefetchServesTheLastValidCopy(t *testing.T) {
 	f := &fakeFetch{replies: map[string][]reply{}}
-	ids := docIDs(f, MaxCIMDInFlight+1, "max-age=60")
+	ids := docIDsAt(f, MaxCIMDInFlight+1, "max-age=60", "https://h%d.example/c.json")
 	c := newClock()
 	r, outcomes := newObservedReg(f, c)
 	last := ids[MaxCIMDInFlight]
@@ -588,9 +755,14 @@ func waitForFetches(t *testing.T, f *fakeFetch, n int32) {
 
 // docIDs gives f a valid document for n URLs on one host and returns them.
 func docIDs(f *fakeFetch, n int, cache string) []string {
+	return docIDsAt(f, n, cache, "https://app.example/c%d.json")
+}
+
+// docIDsAt gives f a valid document for the n URLs format makes of 0 to n-1 and returns them.
+func docIDsAt(f *fakeFetch, n int, cache, format string) []string {
 	ids := make([]string, n)
 	for i := range ids {
-		ids[i] = fmt.Sprintf("https://app.example/c%d.json", i)
+		ids[i] = fmt.Sprintf(format, i)
 		f.replies[ids[i]] = []reply{{body: doc(map[string]any{"client_id": ids[i]}), cache: cache}}
 	}
 	return ids

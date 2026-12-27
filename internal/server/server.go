@@ -23,6 +23,7 @@ import (
 	"github.com/byward-dev/byward/internal/resource"
 	"github.com/byward-dev/byward/internal/store"
 	"github.com/byward-dev/byward/internal/tracing"
+	upstreamanswer "github.com/byward-dev/byward/internal/upstream/answer" // the package server tests name a helper answer
 	"github.com/byward-dev/byward/internal/upstream/stdio"
 )
 
@@ -461,8 +462,7 @@ func admit(maxRequests, maxStreams int, m *metrics.Metrics, u metrics.Upstream, 
 			defer func() { <-sem; m.InFlight(u, kind, -1) }()
 		default:
 			m.Busy(u, kind)
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+			upstreamanswer.Busy(w, r, "1")
 			return
 		}
 		next.ServeHTTP(w, r)

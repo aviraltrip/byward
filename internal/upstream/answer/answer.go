@@ -7,7 +7,10 @@ package answer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"sync/atomic"
 )
 
 // TimeoutMessage is the message of an upstream that did not answer in time (ADR-0018 §7).
@@ -60,6 +63,32 @@ func Encode(v any) []byte {
 func Timeout(method string, id json.RawMessage) []byte {
 	return JSONRPC(method, id, TimeoutMessage, map[string]bool{"upstreamTimeout": true})
 }
+
+// busyKey marks a request whose sender asked to learn whether byward's own cap refused it (WatchBusy).
+type busyKey struct{}
+
+// Busy answers a request byward's own cap refused before any upstream saw it, an HTTP upstream's
+// admission (MaxInFlight, MaxStreams) or a stdio process cap: 503 with retryAfter. A sender that
+// asked (WatchBusy) learns that this cap refused it, not the upstream: an upstream's own 503 never
+// comes through here (#1053).
+func Busy(w http.ResponseWriter, r *http.Request, retryAfter string) {
+	if refused, ok := r.Context().Value(busyKey{}).(*atomic.Bool); ok {
+		refused.Store(true)
+	}
+	w.Header().Set("Retry-After", retryAfter)
+	http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+}
+
+// WatchBusy returns ctx for a request whose refusal by byward's own cap busy then reports (Busy).
+func WatchBusy(ctx context.Context) (_ context.Context, busy func() bool) {
+	refused := &atomic.Bool{}
+	return context.WithValue(ctx, busyKey{}, refused), refused.Load
+}
+
+// Unwatched returns ctx for a request of byward's own that a watched request sends on its way
+// (WatchBusy), such as the DELETE that ends a session whose initialize failed: its refusal is not
+// the watched request's.
+func Unwatched(ctx context.Context) context.Context { return context.WithValue(ctx, busyKey{}, nil) }
 
 // ListenComplete is the completion result of the 2026-07-28 subscriptions/listen with id, which ends
 // the subscription: it is named by the listen request's own id (2026-07-28 subscriptions).

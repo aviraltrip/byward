@@ -337,7 +337,7 @@ func TestGetJSONRetriesOnlyTransientStatuses(t *testing.T) {
 		"503 then 200":    {statuses: []int{503, 200}, calls: 2},
 		"429 twice, 200":  {statuses: []int{429, 429, 200}, calls: 3},
 		"408 then 200":    {statuses: []int{408, 200}, calls: 2},
-		"always 500":      {statuses: []int{500, 500, 500, 500}, wantErr: true, calls: 3},
+		"always 500":      {statuses: []int{500, 500, 500, 500}, wantErr: true, calls: 3}, // 2 retries, as docs/quality-lenses.md gives
 		"404 not retried": {statuses: []int{404, 200}, wantErr: true, calls: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -360,6 +360,9 @@ func TestGetJSONRetriesOnlyTransientStatuses(t *testing.T) {
 }
 
 func TestFetcherBoundsBodiesAndRefusesRedirects(t *testing.T) {
+	if MaxBodyBytes != 64<<10 {
+		t.Fatalf("MaxBodyBytes %d, want the 64 KiB docs/quality-lenses.md and docs/reference/outbound-connections.md give", MaxBodyBytes)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/big":
@@ -393,7 +396,7 @@ func TestFetcherBoundsBodiesAndRefusesRedirects(t *testing.T) {
 		t.Errorf("a success without tokens: %#v, want Fatal with an operator alert", err)
 	}
 	if c := NewHTTPClient(); c.Timeout != 5*time.Second {
-		t.Errorf("timeout = %v", c.Timeout)
+		t.Errorf("timeout = %v, want the 5 s docs/quality-lenses.md gives an IdP fetch", c.Timeout)
 	}
 }
 

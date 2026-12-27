@@ -325,6 +325,9 @@ func TestLookingUpAProcessNeverStartsOneAndRefusesAnotherUser(t *testing.T) {
 }
 
 func TestStartThatOverrunsTheSpawnTimeoutKillsTheProcessAndLeavesNothingBehind(t *testing.T) {
+	if got := newHarness(t, nil).m.cfg.SpawnTimeout; got != 30*time.Second {
+		t.Fatalf("a Manager without SpawnTimeout set bounds a spawn at %s, want the 30 s docs/quality-lenses.md gives", got)
+	}
 	tmp := t.TempDir()
 	h := newHarness(t, func(c *Config) {
 		c.Command = []string{fakeBin, "{session_dir}"}

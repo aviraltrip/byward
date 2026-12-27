@@ -60,6 +60,9 @@ func TestIntegrationPostgres(t *testing.T) {
 		{"CollectDropsExpiredSpentRecords", collectDropsExpiredSpentRecords},
 		{"EveryTableIsCollectedOrBounded", everyTableIsCollectedOrBounded},
 		{"CollectSkipsWhileAnotherReplicaCollects", collectSkipsWhileAnotherReplicaCollects},
+		{"ACollectionCutShortKeepsWhatItDeleted", aCollectionCutShortKeepsWhatItDeleted},
+		{"ARestartedReplicasCollectionMarksItForARestore", aRestartedReplicasCollectionMarksItForARestore},
+		{"ACollectionSkipsARowAWriteHolds", aCollectionSkipsARowAWriteHolds},
 		{"VerifyFullRefusesAnotherCAOrHostName", verifyFullRefusesAnotherCAOrHostName},
 		{"PingAnswersWhileOpenAndFailsAfterClose", pingAnswersWhileOpenAndFailsAfterClose},
 		{"EmptyIdPTokensReadBackAsNone", emptyIdPTokensReadBackAsNone},
@@ -90,6 +93,7 @@ func TestIntegrationPostgres(t *testing.T) {
 		{"CloseEndsTheListeningConnection", closeEndsTheListeningConnection},
 		{"OnlyBehindATransactionPoolerAReplicaWarnsThatNoNotificationArrives", onlyBehindATransactionPoolerAReplicaWarnsThatNoNotificationArrives},
 		{"ABoundedCallToAStalledServerEndsAtItsBound", aBoundedCallToAStalledServerEndsAtItsBound},
+		{"APoolOfSilentConnectionsDoesNotKeepTheDenyListStale", aPoolOfSilentConnectionsDoesNotKeepTheDenyListStale},
 	}
 	// A swept table's case must run, or the walk would pass on a sweep nothing tests.
 	ours := map[string]bool{}
@@ -497,7 +501,8 @@ func storeWrites(t *testing.T, c *pgx.Conn) (n int64) {
 }
 
 // Restore detection reads the store_writes sequence (ADR-0007 §9): every committed write takes a
-// value from it; a refused write commits nothing and takes none.
+// value from it, and so does a collection, once however many passes it runs (#1180); a refused
+// write commits nothing and takes none.
 func onlyCommittedWritesAdvanceTheWriteSequence(t *testing.T, srv *server) {
 	s, db := srv.open(t)
 	c := srv.conn(t, db)
@@ -514,6 +519,15 @@ func onlyCommittedWritesAdvanceTheWriteSequence(t *testing.T, srv *server) {
 	}
 	if got := writes(); got != start+2 {
 		t.Fatalf("store_writes = %d after a refused write, want %d", got, start+2)
+	}
+	for i := range 5 {
+		must(t, s.SpendLogin(ctx, sha256.Sum256([]byte(fmt.Sprint("w", i))), t0, t0.Add(time.Minute)))
+	}
+	before := writes()
+	passes, err := s.collect(ctx, t0.Add(time.Hour), 2)
+	must(t, err)
+	if got := writes(); passes != 14 || got != before {
+		t.Fatalf("a collection's %d passes took %d store_writes values, want 14 passes and none", passes, got-before)
 	}
 }
 
@@ -544,8 +558,8 @@ func everyTableIsCollectedOrBounded(t *testing.T, srv *server) {
 	storetest.CheckCollected(t, tables, true, slices.Collect(maps.Keys(sweptBy))...)
 }
 
-// While another replica collects (it holds the collect lock), Collect returns at once having
-// deleted nothing; once it is done, Collect deletes.
+// While another replica collects (it holds the collect lock), Collect returns after one pass having
+// deleted nothing, yet takes its store_writes value; once it is done, Collect deletes.
 func collectSkipsWhileAnotherReplicaCollects(t *testing.T, srv *server) {
 	s, db := srv.open(t)
 	must(t, s.SpendLogin(ctx, sha256.Sum256([]byte("l")), t0, t0.Add(time.Minute)))
@@ -558,14 +572,67 @@ func collectSkipsWhileAnotherReplicaCollects(t *testing.T, srv *server) {
 
 	quick, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	passes, err := s.collect(quick, t0.Add(time.Hour), collectBatch)
+	must(t, err)
+	if n := count(t, c, "spent_logins"); n != 1 || passes != 1 {
+		t.Fatalf("Collect deleted %d rows in %d passes while another replica held the lock; want none in 1", 1-n, passes)
+	}
+	// It still takes its store_writes value: a replica that only ever loses the lock still has a mark.
+	before := storeWrites(t, c)
 	must(t, s.Collect(quick, t0.Add(time.Hour)))
-	if n := count(t, c, "spent_logins"); n != 1 {
-		t.Fatalf("Collect deleted %d rows while another replica held the lock", 1-n)
+	if got := storeWrites(t, c); got != before+1 || count(t, c, "spent_logins") != 1 {
+		t.Fatalf("store_writes rose by %d while another replica collected, want 1 and nothing deleted", got-before)
 	}
 	must(t, tx.Rollback(ctx))
 	must(t, s.Collect(ctx, t0.Add(time.Hour)))
 	if n := count(t, c, "spent_logins"); n != 0 {
 		t.Fatalf("%d spent logins after Collect, want 0", n)
+	}
+}
+
+// A collection deletes batch rows a pass, each pass committed on its own (#1180): one cut short at
+// its bound, here held on the last table, keeps the rows its earlier passes deleted, so a backlog
+// still shrinks, and keeps its store_writes value; the next one finishes.
+func aCollectionCutShortKeepsWhatItDeleted(t *testing.T, srv *server) {
+	s, db := srv.open(t)
+	for i := range 5 {
+		must(t, s.SpendLogin(ctx, sha256.Sum256([]byte(fmt.Sprint("l", i))), t0, t0.Add(time.Minute)))
+	}
+	holder, c := srv.conn(t, db), srv.conn(t, db)
+	tx, err := holder.Begin(ctx)
+	must(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, "LOCK TABLE clients IN ACCESS EXCLUSIVE MODE")
+	must(t, err)
+
+	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	before := storeWrites(t, c)
+	if err := s.Collect(bounded, t0.Add(time.Hour)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Collect with clients locked: %v, want context.DeadlineExceeded", err)
+	}
+	if n := count(t, c, "spent_logins"); n != 0 {
+		t.Fatalf("%d spent logins after a collection cut short on clients, want 0: their passes committed", n)
+	}
+	// Its store_writes value is taken before the passes, so a collection cut short still marks the
+	// replica for restore detection.
+	if got := storeWrites(t, c); got != before+1 {
+		t.Fatalf("store_writes rose by %d in a collection cut short, want 1", got-before)
+	}
+	must(t, tx.Rollback(ctx))
+	passes, err := s.collect(ctx, t0.Add(time.Hour), 2)
+	must(t, err)
+	if passes != 12 {
+		t.Fatalf("%d passes, want one for each of the 12 statements, none with a full batch left", passes)
+	}
+	for i := range 5 {
+		must(t, s.SpendLogin(ctx, sha256.Sum256([]byte(fmt.Sprint("m", i))), t0, t0.Add(time.Minute)))
+	}
+	if passes, err := s.collect(ctx, t0.Add(time.Hour), 2); err != nil || passes != 14 || count(t, c, "spent_logins") != 0 {
+		t.Fatalf("%d passes, %v; want 14 (spent_logins in 2, 2, then 1 row) and no spent login left", passes, err)
+	}
+	if collectBatch != 10000 {
+		t.Fatalf("collectBatch %d; want 10000 rows a pass", collectBatch)
 	}
 }
 
@@ -727,8 +794,57 @@ func aReplicasFirstCheckFindsARestore(t *testing.T, srv *server) {
 	_, _, err := s.CreateGrant(ctx, grant("g", "tid:a"), 0)
 	must(t, err)
 	restoreCopy(t, srv, db, dump)
-	if restored, epoch, err := s.CheckRestore(ctx); err != nil || !restored || epoch != 2 {
-		t.Fatalf("the first check after a restore: restored=%v epoch=%d, %v; want epoch 2 started", restored, epoch, err)
+	// As watchRestore calls it: the read, then the write with the epoch the read saw.
+	seen, found, err := s.FindRestore(ctx)
+	if err != nil || !found || seen != 1 {
+		t.Fatalf("the first check after a restore: found=%v seen=%d, %v; want a restore found, epoch 1 seen", found, seen, err)
+	}
+	if restored, epoch, err := s.StartEpoch(ctx, seen); err != nil || !restored || epoch != 2 {
+		t.Fatalf("StartEpoch after a restore: restored=%v epoch=%d, %v; want epoch 2 started", restored, epoch, err)
+	}
+	if _, found, err := s.FindRestore(ctx); err != nil || found {
+		t.Fatalf("the check after the new epoch: found=%v, %v; want none", found, err)
+	}
+}
+
+// A collection skips an expired row that a write holds, instead of waiting on it (#1180): the next
+// collection gets it.
+func aCollectionSkipsARowAWriteHolds(t *testing.T, srv *server) {
+	s, db := srv.open(t)
+	held := sha256.Sum256([]byte("held"))
+	must(t, s.SpendLogin(ctx, held, t0, t0.Add(time.Minute)))
+	must(t, s.SpendLogin(ctx, sha256.Sum256([]byte("free")), t0, t0.Add(time.Minute)))
+	holder, c := srv.conn(t, db), srv.conn(t, db)
+	tx, err := holder.Begin(ctx)
+	must(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, "SELECT 1 FROM spent_logins WHERE hash = $1 FOR UPDATE", held[:])
+	must(t, err)
+
+	quick, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := s.collect(quick, t0.Add(time.Hour), collectBatch); err != nil {
+		t.Fatalf("collect with a row held: %v, want it skipped, not waited on", err)
+	}
+	if n := count(t, c, "spent_logins"); n != 1 {
+		t.Fatalf("%d spent logins left, want only the held one", n)
+	}
+}
+
+// A replica restarted after the copy, which has made no write of its own, still finds the restore:
+// its first collection gave it a mark (#1180). Without it, refresh tokens rotated or revoked after
+// the copy would work again, and no store_restored event would be recorded.
+func aRestartedReplicasCollectionMarksItForARestore(t *testing.T, srv *server) {
+	a, db := srv.open(t)
+	dump := copyOf(t, srv, db)
+	_, _, err := a.CreateGrant(ctx, grant("g", "tid:a"), 0)
+	must(t, err)
+	must(t, a.Close())
+	b := srv.openOn(t, db)      // the restarted replica
+	must(t, b.Collect(ctx, t0)) // runBackground collects at once
+	restoreCopy(t, srv, db, dump)
+	if restored, epoch, err := b.CheckRestore(ctx); err != nil || !restored || epoch != 2 {
+		t.Fatalf("a restore after a restarted replica's collection: restored=%v epoch=%d, %v; want epoch 2 started", restored, epoch, err)
 	}
 }
 

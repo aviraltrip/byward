@@ -12,9 +12,10 @@ import (
 // any store failure, instead of holding the request until its client gives up. A caller whose own
 // context ends first still gets that context's error.
 //
-// Revocations, the Events methods and Collect are passed on as they are: background jobs make them
-// with their own bounds, and no OAuth request waits on them. Bounded has only store.Store's methods,
-// so a capability outside it (store.Relay, Ping) is reached through s itself, never through Bounded.
+// Revocations, the Events methods and Collect are passed on as they are: no OAuth request waits on
+// them, and each caller bounds its own calls (#1180; internal/server wires the bounds). Bounded has
+// only store.Store's methods, so a capability outside it (store.Relay, Ping) is reached through s
+// itself, never through Bounded.
 func Bounded(s Store, d time.Duration) Store { return bounded{Store: s, d: d} }
 
 type bounded struct {

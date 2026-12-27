@@ -5,12 +5,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/byward-dev/byward/internal/store"
+	"github.com/byward-dev/byward/internal/testutil/logsink"
+	"github.com/byward-dev/byward/internal/testutil/memstore"
 )
 
 // source is a store.Revocations whose content and failure the test controls.
@@ -24,6 +27,24 @@ func (s *source) Revocations(context.Context) ([]store.Revocation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]store.Revocation(nil), s.revs...), s.err
+}
+
+// timedRevocations records how long each Revocations call of src took and how it ended, as
+// timedEvents (internal/gateway/changes_test.go) does for store.Events.
+type timedRevocations struct {
+	src  store.Revocations
+	mu   sync.Mutex
+	took []time.Duration
+	errs []error
+}
+
+func (r *timedRevocations) Revocations(ctx context.Context) ([]store.Revocation, error) {
+	start := time.Now()
+	revs, err := r.src.Revocations(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.took, r.errs = append(r.took, time.Since(start)), append(r.errs, err)
+	return revs, err
 }
 
 func (s *source) set(revs []store.Revocation, err error) {
@@ -184,7 +205,7 @@ func TestRunKeepsTheListFreshAndStopsWithItsContext(t *testing.T) {
 		mustSync(t, l)
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { l.Run(runCtx, slog.New(slog.NewTextHandler(io.Discard, nil))); close(done) }()
+		go func() { l.Run(runCtx, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second); close(done) }()
 
 		src.set([]store.Revocation{{GrantID: "later", At: time.Now()}}, nil)
 		time.Sleep(3 * MaxStaleness)
@@ -194,6 +215,53 @@ func TestRunKeepsTheListFreshAndStopsWithItsContext(t *testing.T) {
 		}
 		cancel()
 		<-done
+	})
+}
+
+// A sync on a store that stops answering ends at Run's bound, and the next sync, on a store that
+// answers again, makes the list fresh: one silent connection does not keep the list stale, and so
+// every token refused, for good (#1180). Fake time in the bubble.
+func TestRunEndsAHungSyncAtItsBoundAndSyncsAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ms := memstore.New()
+		src := &timedRevocations{src: ms}
+		l := New(src, nil)
+		mustSync(t, l)
+		ms.Hang("Revocations")
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		var logs logsink.Buffer
+		go func() { l.Run(runCtx, slog.New(slog.NewTextHandler(&logs, nil)), 2*time.Second); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		time.Sleep(MaxStaleness + 3*time.Second)
+		synctest.Wait()
+		if _, err := l.Denied("g", "u", time.Now()); !errors.Is(err, errStale) {
+			t.Fatalf("Denied while every sync hangs = %v, want errStale", err)
+		}
+		ms.Resume("Revocations")
+		time.Sleep(syncInterval + time.Second)
+		synctest.Wait()
+		if denied(t, l, "g", "u", time.Now()) {
+			t.Fatal("an unrevoked grant was denied")
+		}
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		hung := 0
+		for i, err := range src.errs[1:] { // the first is mustSync's
+			if err != nil {
+				hung++
+				if !errors.Is(err, context.DeadlineExceeded) || src.took[i+1] != 2*time.Second {
+					t.Errorf("sync %d: %v after %v, want context.DeadlineExceeded after the bound, 2s", i+1, err, src.took[i+1])
+				}
+			}
+		}
+		if hung < 2 {
+			t.Errorf("%d hung syncs, want Run to sync again after a hung sync ended", hung)
+		}
+		if out := logs.String(); !strings.Contains(out, "revocation list sync failed") || !strings.Contains(out, context.DeadlineExceeded.Error()) {
+			t.Errorf("logs %q, want the failed sync with the deadline", out)
+		}
 	})
 }
 

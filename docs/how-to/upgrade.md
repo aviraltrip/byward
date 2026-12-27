@@ -99,6 +99,21 @@ your own say, ticks the box before Allow, or, if it posts the form itself, sends
 `action=allow`: without it byward shows the page again and the sign-in never finishes
 ([running byward](run-byward.md)).
 
+## v0.10: the PostgreSQL pool pings within 2 s
+
+With the PostgreSQL store, the pool now drops a connection that does not answer its ping within 2
+seconds (`pool_ping_timeout`, unless the connection string sets one), so a failover's silent
+connections no longer keep the revocation list stale (#1180). A database whose ping takes 2 seconds
+or more now fails every store call, and byward fails at startup, where v0.9 ran slowly. If yours is
+that slow, set `pool_ping_timeout` in the connection string to a longer duration, or to `-1s` for
+none ([PostgreSQL](postgres.md)).
+
+The replica's background store calls are bounded too: each revocation list sync ends at 5 seconds.
+A store whose revocation reads steadily took 5 to 30 seconds kept the list fresh on v0.9; it now
+fails at startup if a read takes 10 seconds or more (the first sync's bound, as before), and
+otherwise starts and then refuses every access token once the list is 30 seconds old. Both fail
+closed: speed up the database, or its network path, before upgrading.
+
 ## v0.9.1: an http:// OTLP endpoint that asks for TLS stops startup
 
 With tracing on (`OTEL_TRACES_EXPORTER=otlp`), an `http://` endpoint in `OTEL_EXPORTER_OTLP_ENDPOINT`

@@ -151,6 +151,16 @@ decides something):
        answer, or an HTTP 5xx, gives no verdict. A verdict is kept only for a bounded time. _Why:_ in the
        prototype, an upstream that was down at its first probe was taken for 2025-11-25 and kept so, and
        its background retries (§5) then spoke the wrong era to it.
+       _Amended 2026-12-27 (#1168):_ the probe carries byward's own `_meta` (the protocol version, its
+       client info and no client capabilities), never the caller's. A 2025-11-25 verdict whose
+       `initialize` gets an answer a 2026-07-28 server gives (HTTP 400 or 404; defensively also 405, a
+       JSON-RPC method-not-found or invalid-params error, or the 2026-07-28 version) is dropped, so the next
+       request probes again; a failure that says nothing of the era (the caller giving up, no answer,
+       another status or error, another version) keeps it. _Why:_ the caller's `_meta`
+       went to the probe, so one caller whose `_meta` a strict upstream refused had it taken for
+       2025-11-25 by every caller for the verdict's lifetime (spoken to as 2025-11-25 when it serves
+       both eras, its tools hidden when it serves only 2026-07-28); and dropping the
+       verdict on any failure would let one caller giving up make every caller's next request probe.
      - **Legacy upstream sessions held by the core, and their GET listeners, expire when idle,** and get
        a `DELETE` at shutdown (F7, P2). The core holds one GET listener per legacy upstream session, to
        hear its `list_changed` (§10), and each holds one of that upstream's stream slots. A request the

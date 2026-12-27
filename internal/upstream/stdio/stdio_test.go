@@ -963,11 +963,7 @@ func (c *endsOnceWatched) end() { close(c.done) }
 func TestPipesHeldByAProcessOutsideTheGroupAreClosedAfterTheGrace(t *testing.T) {
 	h := newHarness(t, func(c *Config) { c.Clock, c.KillGrace = realClock{}, 50*time.Millisecond })
 	p := h.get(t, "s1", alice)
-	pid, err := strconv.Atoi(call(t, p, "detach"))
-	if err != nil {
-		t.Fatalf("fake did not start a detached grandchild: %v", err)
-	}
-	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	detached(t, p)
 	if err := p.Send(context.Background(), []byte("crash")); err != nil {
 		t.Fatal(err)
 	}
@@ -999,6 +995,21 @@ func TestShutdownKillsWhatIsLeftWhenItsContextEnds(t *testing.T) {
 			t.Fatalf("grandchild %d still runs after Shutdown gave up", child)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The pool kills process groups only, so a descendant that starts its own session outlives
+// Shutdown (#1166). This pins today's gap: a reaper for such descendants (#1183) is to end it.
+func TestADescendantInItsOwnSessionOutlivesShutdown(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.Clock, c.KillGrace = realClock{}, 50*time.Millisecond })
+	p := h.get(t, "s1", alice)
+	pid := detached(t, p)
+	if err := h.m.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, p)
+	if pidGone(pid) {
+		t.Fatalf("the detached grandchild %d ended with Shutdown; update ADR-0003, the security posture and the stdio how-to (#1166)", pid)
 	}
 }
 

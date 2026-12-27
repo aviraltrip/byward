@@ -142,6 +142,33 @@ func TestAnIsolatedProcessCannotReadBywardsKeysStoreOrEnvironment(t *testing.T) 
 	}
 }
 
+// Landlock handles no metadata rights, so a process denied opening byward's key file can still
+// change the mode and times of the file and its directory (#1166). chown, to the process's own uid
+// and gid, changes nothing: it shows only that the call is allowed. This pins today's gap: the
+// launcher's seccomp filter (#1183) is to turn every one of these into an error.
+func TestAnIsolatedProcessCanStillChangeTheMetadataOfBywardsFiles(t *testing.T) {
+	key := secretFile(t, "sealing-key")
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(key), 0o700) }) //nolint:gosec // G302: a directory needs x; restored before t.TempDir removes it
+	p := isolatedHarness(t, nil).get(t, "a1", alice)
+	if got := call(t, p, "open "+key); !strings.HasPrefix(got, "error ") {
+		t.Fatalf("an isolated process opened byward's key: %q; the pin proves nothing", got)
+	}
+	for _, path := range []string{key, filepath.Dir(key)} {
+		for _, change := range []string{"chown", "chtimes", "chmod"} {
+			if got := call(t, p, change+" "+path); got != "ok" {
+				t.Errorf("%s %s: %q; the launcher now refuses it, so update ADR-0003, the security posture, the stdio how-to and the start line (#1166)", change, path, got)
+			}
+		}
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o666 || st.ModTime().Unix() != 0 {
+			t.Errorf("%s is %v, modified %v after the process changed it, want 0666 at the epoch", path, st.Mode().Perm(), st.ModTime())
+		}
+	}
+}
+
 func TestAnIsolatedProcessWritesOnlyInsideItsSessionDirectoryAndTheDeviceFiles(t *testing.T) {
 	p := isolatedHarness(t, nil).get(t, "a1", alice)
 	env := envOf(t, p)

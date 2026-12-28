@@ -259,6 +259,34 @@ has its directory allowed, read and execute, with a warning at every start and a
 naming it; list the directory in `BYWARD_STDIO_ISOLATION_PATHS` to accept it and silence them.
 Under `on`, startup refuses. Files the server reads only once it runs are not checked.
 
+**Code never under a `:rw` path.** byward refuses a command, or an argument that is code, of any
+stdio upstream, one with isolation `off` included, inside any isolated upstream's `:rw` extra path,
+another resource's included, such as
+`node /srv/shared/tools/server.js` with `/srv/shared:rw`: one upstream process could rewrite the
+file, and the next process, another user's, would run what it wrote. An argument is code when it is
+executable or ends in `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.py`, `.pyc`, `.pyz`, `.sh`, `.bash`, `.zsh`, `.rb`, `.pl`, `.php`, `.jar`, `.wasm`, `.dll`, `.tsx` or `.jsx`, in any case. An argument counts as a path when it is absolute, relative to byward's working
+directory, which the process inherits (`node server.js`), or the value of a `--flag=value`
+argument, absolute or relative (`--script=/srv/shared/x.js`, `--require=./hook.js`); a command
+given as a relative path (`./server`) is read from the working directory too. A command whose path
+has a `..` after a link is checked both as written and with the `..` removed, and refused if either
+is inside a `:rw` path: write the command's real path instead, as `realpath` prints it. Any other file is data
+and is allowed, such as `--db-path /srv/shared/app.db` for a server that writes its database, and
+so is a directory argument, such as a filesystem server's root. Keep code on a read-only path, such
+as `/opt/tools`, and `:rw` for data. byward cannot tell code from data in general, so it does not
+catch a script with another name and no execute bit, a path inside an argument in another form
+(`--script /srv/shared/x.js` is checked, `-s/srv/shared/x.js` and `--a=b=/srv/shared/x.js` are not), a module the server loads
+once it runs, or a directory the program runs as code: `python /srv/shared/app` (its
+`__main__.py`), `node /srv/shared/app` (its `package.json` main or `index.js`), `uv run --directory`,
+`npm --prefix` or `dotnet run --project` pointing there. Don't keep any of those under a `:rw` path
+either. The check reads the file at each start, so a process that makes a data
+file executable there makes the next start refuse, naming the file. Don't run byward with its
+working directory inside a `:rw` path: any argument naming an executable file there is refused, so a
+process could create one and block the next start. `byward check --offline` and `doctor` read
+relative paths against their own working directory: run them from the service's. The check reads the mode bits the file system reports, and
+`noexec` does not clear them. If your share shows every file executable, as a CIFS mount of a server
+without the Unix extensions does, the check refuses data arguments there: mount it with the bits
+cleared (for CIFS, `file_mode=0660,dir_mode=0770`, see mount.cifs(8)) or keep data outside `:rw`.
+
 **byward's own files.** byward refuses an extra path, or a command directory, that holds or sits
 inside its keys, store, secret files or temporary directory. The secret files include each static
 client's `client_secret_file` and, with `OTEL_TRACES_EXPORTER=otlp`, the trace exporter's client key

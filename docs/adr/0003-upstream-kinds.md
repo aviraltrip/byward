@@ -1,6 +1,6 @@
 # ADR-0003: Upstream kinds — HTTP relay; stdio processes never shared between users
 
-- Status: Accepted; amended by ADR-0025, 2026-12-04 (#182), 2026-12-05 (#846), 2026-12-06 (#851), 2026-12-27 (#1166) and 2026-12-27 (#1165); amended by ADR-0035; amended by ADR-0036
+- Status: Accepted; amended by ADR-0025, 2026-12-04 (#182), 2026-12-05 (#846), 2026-12-06 (#851), 2026-12-27 (#1166), 2026-12-27 (#1165) and 2026-12-27 (#1198); amended by ADR-0035; amended by ADR-0036
 - Date: 2026-11-05
 - Issue: #2 (F1)
 
@@ -174,6 +174,22 @@ in the issue's Evidence section.
      `O_PATH` it opens a final link itself, and it follows a link in an earlier component. The
      default paths still follow links, since `/lib` and `/bin` are links on merged-usr hosts; no
      process can write where they are.
+   - **2026-12-27 (#1198):** a command, or an argument that names code (an absolute path, a path
+     relative to byward's working directory, or a `--flag=` value, and a relative command), inside any isolated upstream's `:rw` extra path is refused, naming the path, why it is code and the
+     setting. Any isolated upstream's, of any resource: one process could rewrite the file, no link
+     needed, and the next process, another user's, would run it with its own rules and tokens. The
+     check covers every upstream's command, one with isolation `off` included, since a confined
+     process rewriting code that runs unconfined escapes its rules. An `off` upstream grants nothing,
+     so its own `:rw` entries impose nothing; without Landlock nothing is confined and nothing is
+     checked. An argument
+     is code when it has an execute bit or one fixed list of script and module extensions, in any
+     case (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.py`, `.pyc`, `.pyz`, `.sh`, `.bash`, `.zsh`, `.rb`, `.pl`, `.php`, `.jar`, `.wasm`, `.dll`, `.tsx` or `.jsx`). Any other file is data, as a database the server
+     writes under `:rw` must be, and still works, as does a directory argument. byward cannot tell
+     code from data in general: a script with another name and no execute bit, a path inside an
+     argument in a form other than an absolute path, a path relative to byward's working directory
+     (which the process inherits) or a `--flag=` value, a directory the program runs as code
+     (`python /srv/app`, `node /srv/app`), and a file the server loads once it runs are not checked
+     (Known gaps). Code goes on a read-only path; `:rw` is for data.
    - `HOME` and `TMPDIR` are `{session_dir}/home` and `{session_dir}/tmp`. With isolation on, the
      operator's env file may not set them: startup refuses it, naming the variable. A `HOME` outside
      the rules would fail at a server's first write, in a way that names no cause.

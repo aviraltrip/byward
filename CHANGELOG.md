@@ -34,6 +34,13 @@ What changed in each byward release, for the operators who run it. The format fo
   An entry of `BYWARD_STDIO_ISOLATION_PATHS`, or a resource's `stdio-isolation-paths`, that is a
   `:rw` entry or inside one is refused in every mode, and `byward check --offline` reports it, naming
   both entries. See [upgrading](docs/how-to/upgrade.md#v010-an-extra-path-inside-a-rw-extra-path-stops-startup).
+- **A stdio command or script inside a `:rw` isolation path stops startup** ([#1198](https://github.com/byward-dev/byward/issues/1198)).
+  A command, or an argument that names code (an absolute or relative path, or a `--flag=` value, and a relative command;
+  executable, or named as a script or module, such as `.js`, `.py` or `.sh`), of any upstream, one with stdio isolation `off` included, inside
+  any isolated upstream's `:rw` extra path, another resource's included, is refused wherever
+  Landlock is available, and `byward check --offline` reports it. One upstream process could rewrite the file and the next process, another user's, would run
+  it. A data file there, such as a database, still works. See
+  [upgrading](docs/how-to/upgrade.md#v010-a-stdio-command-or-script-inside-a-rw-isolation-path-stops-startup).
 - **A public URL whose path no resource can have stops startup** ([#1195](https://github.com/byward-dev/byward/pull/1195), [#1174](https://github.com/byward-dev/byward/issues/1174)).
   `BYWARD_PUBLIC_URL`'s path is now checked as a resources file's `path` is: segments of letters,
   digits, `-`, `.`, `_` and `~`, with no `%`-escape, no empty, `.` or `..` segment, and not a path

@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/byward-dev/byward/internal/config"
@@ -117,6 +119,11 @@ func (o ownPath) named() string {
 func planIsolation(cfg *config.Config, u *config.Upstream, h isolationHost) (*stdio.Isolation, []isolationFinding, error) {
 	modeName, pathsName := cfg.ValuesOfUpstream(u).NameAsGiven("stdio-isolation"), cfg.ValuesOfUpstream(u).NameAsGiven("stdio-isolation-paths")
 	if u.StdioIsolation == "off" {
+		if _, err := h.abi(); err == nil { // without Landlock no process is confined, so none can rewrite more than another
+			if err := refuseRewritable(u, h, writablePaths(cfg, h)); err != nil {
+				return nil, nil, err
+			}
+		}
 		return nil, []isolationFinding{{status: doctor.Warn, setting: modeName,
 			message: "stdio upstream processes are not isolated: each can read the others' session directories and environment, and byward's keys, store and secret files",
 			fix:     "set it to auto or on (ADR-0003, docs/how-to/stdio-upstream.md)"}}, nil
@@ -152,6 +159,9 @@ func planIsolation(cfg *config.Config, u *config.Upstream, h isolationHost) (*st
 		iso.Paths = append(iso.Paths, isolation.Rule{Path: r, Access: access, Exact: true})
 	}
 	if err := nestedUnderReadWrite(u.StdioIsolationPaths, iso.Paths, pathsName); err != nil {
+		return nil, nil, err
+	}
+	if err := refuseRewritable(u, h, writablePaths(cfg, h)); err != nil {
 		return nil, nil, err
 	}
 	defaults := resolvedDefaults(h)
@@ -217,6 +227,28 @@ func underDefault(o ownPath, def, modeName string) isolationFinding {
 	return f
 }
 
+// writablePath is a read-write extra path of any upstream, resolved, with the setting that lists it.
+type writablePath struct{ path, given, setting string }
+
+// writablePaths are the read-write extra paths of every isolated upstream, of every resource
+// (#1198): a confined process of any of them can rewrite a file there. An upstream with isolation off
+// grants nothing, so its paths impose nothing. One that cannot be resolved is its own upstream's
+// start refusal.
+func writablePaths(cfg *config.Config, h isolationHost) []writablePath {
+	var out []writablePath
+	for _, u := range cfg.Upstreams() {
+		if u.StdioIsolation == "off" {
+			continue
+		}
+		for _, p := range u.StdioIsolationPaths {
+			if r, err := h.resolve(p.Path); err == nil && p.Write {
+				out = append(out, writablePath{r, p.Path, cfg.ValuesOfUpstream(u).NameAsGiven("stdio-isolation-paths")})
+			}
+		}
+	}
+	return out
+}
+
 // commandDirs checks that the command and each absolute-path argument are under a rule (decision 4,
 // and the user's decision of 2026-12-04): under auto, each one outside is allowed by its directory,
 // read and execute, with a finding; under on, startup refuses. A directory that is / or overlaps one
@@ -260,6 +292,164 @@ func commandDirs(u *config.Upstream, h isolationHost, own []ownPath, rules []iso
 			fix:     "list it there to allow it on purpose and silence this, or move the command under /usr or /opt"})
 	}
 	return added, findings, nil
+}
+
+// refuseRewritable refuses u's command, or a code argument, inside any isolated upstream's read-write
+// extra path (writable, #1198), whatever u's own mode: one confined process could rewrite it, and the
+// next, another user's or an unconfined one, would run it.
+func refuseRewritable(u *config.Upstream, h isolationHost, writable []writablePath) error {
+	paths, err := stdio.CommandPaths(u.Command, u.Env, h.lookup)
+	if err != nil {
+		return nil // the manager refuses the command itself, naming its settings
+	}
+	for i, cp := range paths {
+		if resolved, err := h.resolve(cp.Path); err == nil {
+			if err := rewritable(cp, i == 0, resolved, writable); err != nil { // CommandPaths puts the command first
+				return err
+			}
+		}
+	}
+	wd, _ := os.Getwd()
+	for _, p := range relativePaths(u.Command, wd) {
+		if resolved, err := h.resolve(p.path); err == nil {
+			if err := rewritable(stdio.CommandPath{Path: p.path}, p.command, resolved, writable); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// relativePath is a file the command names that CommandPaths leaves out, and whether it is the command.
+type relativePath struct {
+	path    string
+	command bool
+}
+
+// relativePaths are the files argv names that CommandPaths leaves out or reads elsewhere, which the
+// process may run all the same, relative ones against wd, byward's working directory, which the
+// process inherits: a command given as a path name (./server, /link/../tool), which an unisolated
+// process runs as written while CommandPaths cleans it; a relative argument (node
+// server.js); and the value of a --flag=value argument, split at the first =, absolute or relative
+// (--require=./hook.js). A relative one is joined to wd, not cleaned, so the walk takes its .. from
+// where a linked directory leads, as the kernel does. Without wd only absolute values are returned.
+func relativePaths(argv []string, wd string) []relativePath {
+	var out []relativePath
+	join := func(p string, command bool) {
+		if filepath.IsAbs(p) {
+			out = append(out, relativePath{p, command})
+		} else if wd != "" {
+			out = append(out, relativePath{wd + string(filepath.Separator) + p, command}) // not cleaned
+		}
+	}
+	if len(argv) > 0 && strings.ContainsRune(argv[0], filepath.Separator) { // a bare name is found on the PATH
+		join(argv[0], true)
+	}
+	for _, a := range argv[min(1, len(argv)):] {
+		if strings.Contains(a, stdio.SessionDirPlaceholder) {
+			continue
+		}
+		if _, v, ok := strings.Cut(a, "="); ok && v != "" {
+			join(v, false)
+		}
+		if !filepath.IsAbs(a) {
+			join(a, false)
+		}
+	}
+	return out
+}
+
+// codeExtensions name the scripts and modules an interpreter runs (#1198): an argument with one, or
+// with an execute bit, inside a read-write extra path is refused. Any other file there is data, such
+// as a database the server writes. Compared without case.
+var codeExtensions = []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".pyc", ".pyz", ".sh", ".bash", ".zsh", ".rb", ".pl", ".php", ".jar", ".wasm", ".dll", ".tsx", ".jsx"}
+
+// rewritable refuses a command path inside one of writable (#1198): the command itself, or an
+// argument file that is code, executable or named as a script (codeExtensions). One process could
+// rewrite it, and the next, another user's, would run it. A directory, and any other file, is data,
+// as a filesystem server's root or a database is; a directory's rule is exact, so it cannot be moved
+// (#1165). Inside means the file itself, or any entry the kernel passes through to reach it
+// (reachedEntries): a link there, to code outside, could be repointed.
+func rewritable(cp stdio.CommandPath, command bool, resolved string, writable []writablePath) error {
+	fi, err := os.Stat(resolved)
+	if err != nil || fi.IsDir() || (command && !fi.Mode().IsRegular()) { // only a regular file can be executed
+		return nil
+	}
+	what := "the command runs " + cp.Path
+	if !command {
+		what = codeArgument(cp.Path, resolved, fi)
+		if what == "" {
+			return nil
+		}
+	}
+	reached := reachedEntries(cp.Path)
+	for _, w := range writable {
+		if !slices.ContainsFunc(reached, func(e string) bool { return fspath.Within(w.path, e) }) {
+			continue
+		}
+		where := what + ", which is inside " + w.given + ", which " + w.setting + " lists read-write"
+		if cp.Hidden { // w.given would show part of the hidden PATH entry (security invariant 2)
+			where = "the command, found on the PATH from the upstream environment (not shown), is inside a path " + w.setting + " lists read-write"
+		}
+		return fmt.Errorf("%s: one upstream process could rewrite it, and the next, another user's, would run it: move code to a read-only path and keep :rw for data", where)
+	}
+	return nil
+}
+
+// maxLinks is how many links reachedEntries follows, as Linux's path walk does (MAXSYMLINKS), and
+// as internal/store/sqlite's maxLinks does.
+const maxLinks = 40
+
+// reachedEntries are the entries the kernel passes through to resolve the absolute path p: each
+// component where it sits in its resolved parent, a link followed one hop at a time, so every link of
+// a chain has its own entry wherever it points (#1198). A relative target is walked from the link's
+// directory, and ".." in it steps up from what is reached so far, not from the text.
+func reachedEntries(p string) []string {
+	var out []string
+	links := 0
+	var walk func(dir string, target string) string
+	walk = func(dir string, target string) string {
+		for _, c := range strings.Split(target, "/") {
+			switch c {
+			case "", ".":
+				continue
+			case "..":
+				dir = filepath.Dir(dir)
+				continue
+			}
+			next := filepath.Join(dir, c)
+			out = append(out, next)
+			to, err := os.Readlink(next)
+			if err != nil { // not a link, or missing
+				dir = next
+				continue
+			}
+			if links++; links > maxLinks {
+				return next
+			}
+			if filepath.IsAbs(to) {
+				dir = "/"
+			}
+			dir = walk(dir, to)
+		}
+		return dir
+	}
+	walk("/", p)
+	return out
+}
+
+// codeArgument names why the argument file at p (resolved to resolved) is code, or is "" for data:
+// it is executable, or its name, or its target's, has one of codeExtensions.
+func codeArgument(p, resolved string, fi fs.FileInfo) string {
+	if fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 { // a socket's or FIFO's mode bits run nothing; its name still counts
+		return "the argument " + p + " is executable"
+	}
+	for _, name := range []string{p, resolved} {
+		if ext := filepath.Ext(name); slices.Contains(codeExtensions, strings.ToLower(ext)) {
+			return "the argument " + p + " is named as a script (" + ext + ")"
+		}
+	}
+	return ""
 }
 
 // deviceRules are the default rules on device files, which allow those files alone.

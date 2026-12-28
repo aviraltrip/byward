@@ -1,7 +1,10 @@
 package server
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,7 +46,13 @@ func resolved(t *testing.T, p string) string {
 // executable writes an executable file named name in a new directory and returns its path.
 func executable(t *testing.T, name string) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), name)
+	return executableIn(t, t.TempDir(), name)
+}
+
+// executableIn writes an executable file named name in dir and returns its path.
+func executableIn(t *testing.T, dir, name string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // G306: an executable the test runs
 		t.Fatal(err)
 	}
@@ -215,6 +224,313 @@ func TestAnExtraPathInsideAReadWriteOneIsRefusedInEveryMode(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A command, or an argument file that is code, inside any isolated upstream's read-write extra path is
+// refused under auto and on (#1198): one process could rewrite it, and the next, another user's, would run it.
+// Code is the command itself, a file with an execute bit, or one named with a script's or module's
+// extension (codeExtensions), in any case. That holds for the upstream's own :rw path and for another
+// resource's, a gateway upstream's included. Any other file there is data, as a database the server
+// writes is, and is still planned, as are a directory argument and code outside every :rw path.
+// Inside is on the path as the launcher reaches it: a link in the :rw path to code outside it is
+// refused too, as a process could repoint it. Found on the operator's PATH, the refusal shows neither the command nor the read-write path, which
+// is a prefix of the hidden directory.
+func TestACommandOrCodeInsideAnIsolatedUpstreamsReadWritePathIsRefusedUnderAutoAndOn(t *testing.T) {
+	shared, beside := resolved(t, t.TempDir()), resolved(t, t.TempDir())
+	tools, bin := filepath.Join(shared, "tools"), filepath.Join(shared, "bin")
+	for _, d := range []string{tools, bin} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script, db := fileIn(t, tools, "server.js"), fileIn(t, tools, "app.db")
+	// byward's working directory, which a process inherits: a relative argument names a file there. It is
+	// reached through a link, as a shell's cd leaves it, so a .. in an argument steps up from tools.
+	wd := linkTo(t, tools)
+	t.Chdir(wd)
+	server, tool := executableIn(t, bin, "shared-server"), executableIn(t, tools, "tool")
+	// Links inside the :rw path to code outside it, which any process there could repoint: to a
+	// script, to the shell as the command, and a directory on the script's path.
+	elsewhere := resolved(t, t.TempDir())
+	scriptLink, shellLink, libLink, current := filepath.Join(tools, "run.sh"), filepath.Join(bin, "sh"), filepath.Join(shared, "lib"), filepath.Join(tools, "current")
+	for link, target := range map[string]string{scriptLink: fileIn(t, elsewhere, "real.sh"), shellLink: "/bin/sh", libLink: elsewhere, current: fileIn(t, elsewhere, "app.js")} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fileIn(t, elsewhere, "lib.js")
+	sharedLink, linkIntoShared := linkTo(t, shared), filepath.Join(linkTo(t, tools), "server.js")     // the :rw path, and a script in it, each named through a link outside it
+	entry, linkToLink := filepath.Join(beside, "entry.js"), filepath.Join(linkTo(t, tools), "run.sh") // a link outside to a script inside; a linked directory to a link inside
+	if err := os.Symlink(script, entry); err != nil {
+		t.Fatal(err)
+	}
+	// A FIFO with execute bits, as a server's socket or pipe left from its last run is: data.
+	fifo := filepath.Join(tools, "server.fifo")
+	if err := syscall.Mkfifo(fifo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fifo, 0o755); err != nil { //nolint:gosec // G302: the execute bits are what the row checks
+		t.Fatal(err)
+	}
+	// A FIFO named as a script, and a script name in the :rw path linking to a FIFO outside: an
+	// interpreter runs what a process writes into it.
+	fifoScript, fifoLink := filepath.Join(tools, "in.py"), filepath.Join(tools, "pipe.js")
+	if err := syscall.Mkfifo(fifoScript, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(elsewhere, "pipe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(elsewhere, "pipe"), fifoLink); err != nil {
+		t.Fatal(err)
+	}
+	// A socket with execute bits, as bind leaves it under umask 022: data, unless named as a script.
+	// Its own short :rw path, as a socket's path is limited (104 bytes on macOS).
+	sockets := shortDir(t)
+	sock, sockScript := listenUnix(t, filepath.Join(sockets, "srv.sock")), listenUnix(t, filepath.Join(sockets, "srv.js"))
+	sockRW := []config.IsolationPath{{Path: sockets, Write: true}}
+	// A script named through a link to the :rw path's parent: the walk goes on from where it leads.
+	parentArg := filepath.Join(linkTo(t, filepath.Dir(shared)), filepath.Base(shared), "tools", "server.js")
+	// ".." after a link steps up from where the link leads, not from the text: in the argument, and
+	// in a relative link's target.
+	dotDot := linkTo(t, tools) + "/../tools/server.js"
+	via := resolved(t, t.TempDir())
+	viaLink, viaRel := filepath.Join(via, "L"), filepath.Join(via, "rel.js")
+	for link, target := range map[string]string{viaLink: tools, viaRel: "L/../tools/server.js"} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A chain of 30 links outside the :rw path before the one in it (macOS stops at 32).
+	deep := resolved(t, t.TempDir())
+	deepStart, next := filepath.Join(deep, "l0.sh"), scriptLink
+	for i := 29; i >= 0; i-- {
+		link := filepath.Join(deep, "l"+strconv.Itoa(i)+".sh")
+		if err := os.Symlink(next, link); err != nil {
+			t.Fatal(err)
+		}
+		next = link
+	}
+	// Chains whose middle link is in the :rw path: to a script, relative, to the shell, to a directory.
+	argChain, relChain, cmdChain, dirChain := filepath.Join(beside, "a.js"), filepath.Join(beside, "rel.js"), filepath.Join(beside, "cmd"), filepath.Join(beside, "dl")
+	relTarget, err := filepath.Rel(beside, scriptLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{argChain: scriptLink, relChain: relTarget, cmdChain: shellLink, dirChain: libLink} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rw := []config.IsolationPath{{Path: shared, Write: true}}
+	const suffix = " lists read-write: one upstream process could rewrite it, and the next, another user's, would run it: move code to a read-only path and keep :rw for data"
+	inShared := ", which is inside " + shared + ", which BYWARD_STDIO_ISOLATION_PATHS" + suffix
+	type row struct {
+		name       string
+		own, other []config.IsolationPath // the upstream's extra paths, and another resource's
+		gateway    bool                   // the other resource is a gateway, its upstream the one with other
+		command    []string
+		env        map[string]string
+		want       string // the whole refusal; "" for planned
+	}
+	cases := []row{
+		{"a script in its own :rw path", rw, nil, false, []string{"/bin/sh", script}, nil, "the argument " + script + " is named as a script (.js)" + inShared},
+		{"the command in its own :rw path", rw, nil, false, []string{server}, nil, "the command runs " + server + inShared},
+		{"an executable argument without an extension", rw, nil, false, []string{"/bin/sh", "-c", "true", tool}, nil, "the argument " + tool + " is executable" + inShared},
+		{"a script after flags", nil, rw, false, []string{"/bin/sh", "-u", "--flag", script}, nil, "the argument " + script + " is named as a script (.js)" + inShared},
+		{"a script in another resource's :rw path", nil, rw, false, []string{"/bin/sh", script}, nil, "the argument " + script + " is named as a script (.js)" + inShared},
+		{"a script in a gateway upstream's :rw path", nil, rw, true, []string{"/bin/sh", script}, nil, "the argument " + script + " is named as a script (.js)" + inShared},
+		{"a script listed :rw itself", []config.IsolationPath{{Path: script, Write: true}}, nil, false, []string{"/bin/sh", script}, nil,
+			"the argument " + script + " is named as a script (.js), which is inside " + script + ", which BYWARD_STDIO_ISOLATION_PATHS" + suffix},
+		{"found on the operator's PATH, in another's :rw path", nil, rw, false, []string{"shared-server"}, map[string]string{"PATH": bin},
+			"the command, found on the PATH from the upstream environment (not shown), is inside a path BYWARD_STDIO_ISOLATION_PATHS" + suffix},
+		{"a script through a link in a :rw path", rw, nil, false, []string{"/bin/sh", scriptLink}, nil, "the argument " + scriptLink + " is named as a script (.sh)" + inShared},
+		{"a link without an extension to a script", rw, nil, false, []string{"/bin/sh", current}, nil, "the argument " + current + " is named as a script (.js)" + inShared},
+		{"a link outside a :rw path to a script inside it", rw, nil, false, []string{"/bin/sh", entry}, nil, "the argument " + entry + " is named as a script (.js)" + inShared},
+		{"a linked directory to a link in a :rw path", rw, nil, false, []string{"/bin/sh", linkToLink}, nil, "the argument " + linkToLink + " is named as a script (.sh)" + inShared},
+		{"a chain of links whose middle one is in a :rw path", rw, nil, false, []string{"/bin/sh", argChain}, nil, "the argument " + argChain + " is named as a script (.js)" + inShared},
+		{"a relative chain of links whose middle one is in a :rw path", rw, nil, false, []string{"/bin/sh", relChain}, nil, "the argument " + relChain + " is named as a script (.js)" + inShared},
+		{"the command through a chain of links via a :rw path", rw, nil, false, []string{cmdChain}, nil, "the command runs " + cmdChain + inShared},
+		{"a script under a chain of directory links via a :rw path", rw, nil, false, []string{"/bin/sh", filepath.Join(dirChain, "lib.js")}, nil, "the argument " + filepath.Join(dirChain, "lib.js") + " is named as a script (.js)" + inShared},
+		{"a chain of 30 links outside a :rw path before one in it", rw, nil, false, []string{"/bin/sh", deepStart}, nil, "the argument " + deepStart + " is named as a script (.sh)" + inShared},
+		{"a .. after a link into a :rw path", rw, nil, false, []string{"/bin/sh", dotDot}, nil, "the argument " + dotDot + " is named as a script (.js)" + inShared},
+		{"a link whose relative target has a .. after a link into a :rw path", rw, nil, false, []string{"/bin/sh", viaRel}, nil, "the argument " + viaRel + " is named as a script (.js)" + inShared},
+		{"a relative script argument in byward's working directory, in a :rw path", rw, nil, false, []string{"/bin/sh", "server.js"}, nil, "the argument " + filepath.Join(wd, "server.js") + " is named as a script (.js)" + inShared},
+		{"a ./ script argument in byward's working directory, in a :rw path", rw, nil, false, []string{"/bin/sh", "./server.js"}, nil, "the argument " + wd + "/./server.js is named as a script (.js)" + inShared},
+		{"a relative argument whose .. steps up from where the linked working directory leads, in a :rw path", rw, nil, false, []string{"/bin/sh", "../tools/server.js"}, nil, "the argument " + wd + "/../tools/server.js is named as a script (.js)" + inShared},
+		{"a script given as a relative --flag=path argument, in a :rw path", rw, nil, false, []string{"/bin/sh", "--script=server.js"}, nil, "the argument " + wd + "/server.js is named as a script (.js)" + inShared},
+		{"a script given as a ./ --flag=path argument, in a :rw path", rw, nil, false, []string{"/bin/sh", "--require=./server.js"}, nil, "the argument " + wd + "/./server.js is named as a script (.js)" + inShared},
+		{"a relative command whose .. steps up from where the linked working directory leads, in a :rw path", rw, nil, false, []string{"../bin/shared-server"}, nil, "the command runs " + wd + "/../bin/shared-server" + inShared},
+		{"a script given as a --flag=/path argument, in a :rw path", rw, nil, false, []string{"/bin/sh", "--script=" + script}, nil, "the argument " + script + " is named as a script (.js)" + inShared},
+		{"a relative data argument in byward's working directory, in a :rw path", rw, nil, false, []string{"/bin/sh", "app.db", "--db=" + db}, nil, ""},
+		{"an executable FIFO in a :rw path", rw, nil, false, []string{"/bin/sh", fifo}, nil, ""},
+		{"a FIFO named as a script in a :rw path", rw, nil, false, []string{"/bin/sh", fifoScript}, nil, "the argument " + fifoScript + " is named as a script (.py)" + inShared},
+		{"a script name in a :rw path linking to a FIFO outside", rw, nil, false, []string{"/bin/sh", fifoLink}, nil, "the argument " + fifoLink + " is named as a script (.js)" + inShared},
+		{"an executable socket in a :rw path", sockRW, nil, false, []string{"/bin/sh", sock}, nil, ""},
+		{"a socket named as a script in a :rw path", sockRW, nil, false, []string{"/bin/sh", sockScript}, nil,
+			"the argument " + sockScript + " is named as a script (.js), which is inside " + sockets + ", which BYWARD_STDIO_ISOLATION_PATHS" + suffix},
+		{"a script named through a link to the :rw path's parent", rw, nil, false, []string{"/bin/sh", parentArg}, nil, "the argument " + parentArg + " is named as a script (.js)" + inShared},
+		{"the command through a link in a :rw path", rw, nil, false, []string{shellLink}, nil, "the command runs " + shellLink + inShared},
+		{"a script under a linked directory in a :rw path", nil, rw, false, []string{"/bin/sh", filepath.Join(libLink, "lib.js")}, nil,
+			"the argument " + filepath.Join(libLink, "lib.js") + " is named as a script (.js)" + inShared},
+		{"a script in a :rw path given through a link", []config.IsolationPath{{Path: sharedLink, Write: true}}, nil, false, []string{"/bin/sh", script}, nil,
+			"the argument " + script + " is named as a script (.js), which is inside " + sharedLink + ", which BYWARD_STDIO_ISOLATION_PATHS" + suffix},
+		{"a script given through a link into a :rw path", nil, rw, false, []string{"/bin/sh", linkIntoShared}, nil, "the argument " + linkIntoShared + " is named as a script (.js)" + inShared},
+		{"a data file in a :rw path", nil, rw, false, []string{"/bin/sh", "--db-path", db}, nil, ""},
+		{"a directory argument in a :rw path", nil, rw, false, []string{"/bin/sh", "-c", "true", tools}, nil, ""},
+		{"code under a read-only extra path", []config.IsolationPath{{Path: shared}}, nil, false, []string{"/bin/sh", script, tool}, nil, ""},
+	}
+	// Every extension the docs list, written out rather than read from codeExtensions, so one dropped
+	// there fails its row; and two in another case.
+	for _, ext := range []string{".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".pyc", ".pyz", ".sh", ".bash", ".zsh", ".rb", ".pl", ".php", ".jar", ".wasm", ".dll", ".tsx", ".jsx", ".PY", ".Js"} {
+		named := fileIn(t, tools, "code"+ext)
+		cases = append(cases, row{"an argument named " + ext, nil, rw, false, []string{"/bin/sh", named}, nil,
+			"the argument " + named + " is named as a script (" + ext + ")" + inShared})
+		outside := fileIn(t, beside, "code"+ext)
+		cases = append(cases, row{"an argument named " + ext + " outside every :rw path", nil, rw, false, []string{"/bin/sh", outside}, nil, ""})
+	}
+	for _, mode := range []string{"auto", "on"} {
+		for _, c := range cases {
+			cfg := isolationCfg(t, mode)
+			u := &cfg.Resources[0].Upstream
+			u.Command, u.Env, u.StdioIsolationPaths = c.command, c.env, c.own
+			if mode == "on" { // on refuses a command no rule allows; allow each, read-only, to reach the check
+				u.StdioIsolationPaths = append(slices.Clone(c.own), config.IsolationPath{Path: beside})
+				if c.own == nil {
+					u.StdioIsolationPaths = append(u.StdioIsolationPaths, config.IsolationPath{Path: shared})
+				}
+			}
+			other := config.Resource{Upstream: config.Upstream{Command: []string{"/bin/sh"}, StdioIsolation: mode, StdioIsolationPaths: c.other}}
+			if c.gateway {
+				other = config.Resource{Gateway: []config.Upstream{{Name: "g", Command: []string{"/bin/sh"}, StdioIsolation: mode, StdioIsolationPaths: c.other}}}
+			}
+			cfg.Resources = append(cfg.Resources, other)
+			_, _, err := planIsolation(cfg, &cfg.Resources[0].Upstream, testHost(t, 9))
+			switch {
+			case c.want == "" && err != nil:
+				t.Errorf("%s, %s: %v, want it planned", mode, c.name, err)
+			case c.want != "" && (err == nil || err.Error() != c.want):
+				t.Errorf("%s, %s: %v,\nwant %s", mode, c.name, err, c.want)
+			}
+		}
+	}
+}
+
+// An upstream with isolation off is refused too when its command or script is inside an isolated
+// upstream's :rw path: a confined process could rewrite code that runs unconfined. Its own paths, and
+// another unisolated upstream's, grant nothing; without Landlock nothing is confined.
+func TestAnUnisolatedUpstreamsCodeInsideAnIsolatedUpstreamsReadWritePathIsRefused(t *testing.T) {
+	shared, beside := resolved(t, t.TempDir()), resolved(t, t.TempDir())
+	script, server, outside := fileIn(t, shared, "server.js"), executableIn(t, shared, "shared-server"), fileIn(t, beside, "server.js")
+	rw := []config.IsolationPath{{Path: shared, Write: true}}
+	inShared := ", which is inside " + shared + ", which BYWARD_STDIO_ISOLATION_PATHS lists read-write: one upstream process could rewrite it, and the next, another user's, would run it: move code to a read-only path and keep :rw for data"
+	noLandlock := testHost(t, 9)
+	noLandlock.abi = func() (int, error) { return 0, errors.New("unsupported") }
+	// byward's working directory, which the process inherits, reached through a link: a relative
+	// argument names a file there, and a .. steps up from shared, as the kernel takes it.
+	wd := linkTo(t, shared)
+	t.Chdir(wd)
+	executableIn(t, shared, "sh") // a bare command name is looked up on the PATH, never in the working directory
+	cases := []struct {
+		name      string
+		own       []config.IsolationPath // the off upstream's own extra paths
+		otherMode string                 // the other resource's mode, which lists rw
+		command   []string
+		host      isolationHost
+		want      string // the whole refusal; "" for planned
+	}{
+		{"a script in an isolated upstream's :rw path", nil, "auto", []string{"/bin/sh", script}, testHost(t, 9), "the argument " + script + " is named as a script (.js)" + inShared},
+		{"a relative script in byward's working directory, in an isolated upstream's :rw path", nil, "auto", []string{"/bin/sh", "server.js"}, testHost(t, 9), "the argument " + wd + "/server.js is named as a script (.js)" + inShared},
+		{"a script given as a relative --flag=path argument, in an isolated upstream's :rw path", nil, "auto", []string{"/bin/sh", "--script=server.js"}, testHost(t, 9), "the argument " + wd + "/server.js is named as a script (.js)" + inShared},
+		{"a relative command whose .. steps up from where the linked working directory leads, in an isolated upstream's :rw path", nil, "auto", []string{"../" + filepath.Base(shared) + "/shared-server"}, testHost(t, 9), "the command runs " + wd + "/../" + filepath.Base(shared) + "/shared-server" + inShared},
+		{"a script given as a --flag=/path argument, in an isolated upstream's :rw path", nil, "auto", []string{"/bin/sh", "--script=" + script}, testHost(t, 9), "the argument " + script + " is named as a script (.js)" + inShared},
+		{"the command in an isolated upstream's :rw path", nil, "on", []string{server}, testHost(t, 9), "the command runs " + server + inShared},
+		{"an absolute command whose .. steps up from where a link leads, in an isolated upstream's :rw path", nil, "auto", []string{wd + "/../" + filepath.Base(shared) + "/shared-server"}, testHost(t, 9), "the command runs " + wd + "/../" + filepath.Base(shared) + "/shared-server" + inShared},
+		{"a bare command name that a file in byward's working directory has too", nil, "auto", []string{"sh"}, testHost(t, 9), ""},
+		{"a script outside every :rw path", nil, "auto", []string{"/bin/sh", outside}, testHost(t, 9), ""},
+		{"a script in its own :rw path", rw, "off", []string{"/bin/sh", script}, testHost(t, 9), ""},
+		{"a script in another unisolated upstream's :rw path", nil, "off", []string{"/bin/sh", script}, testHost(t, 9), ""},
+		{"a script in an isolated upstream's :rw path, without Landlock", nil, "auto", []string{"/bin/sh", script}, noLandlock, ""},
+	}
+	for _, c := range cases {
+		cfg := isolationCfg(t, "off")
+		u := &cfg.Resources[0].Upstream
+		u.Command, u.StdioIsolationPaths = c.command, c.own
+		otherPaths := rw
+		if c.own != nil {
+			otherPaths = nil
+		}
+		cfg.Resources = append(cfg.Resources, config.Resource{Upstream: config.Upstream{Command: []string{"/bin/sh"}, StdioIsolation: c.otherMode, StdioIsolationPaths: otherPaths}})
+		_, _, err := planIsolation(cfg, u, c.host)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v, want it planned", c.name, err)
+		case c.want != "" && (err == nil || err.Error() != c.want):
+			t.Errorf("%s: %v,\nwant %s", c.name, err, c.want)
+		}
+	}
+}
+
+// A refusal for another resource's :rw path names that resource's key as the resources file gives it,
+// not the flat setting.
+func TestACodeRefusalNamesTheOtherResourcesSettingAsGiven(t *testing.T) {
+	shared := resolved(t, t.TempDir())
+	script := fileIn(t, shared, "server.js")
+	file := filepath.Join(t.TempDir(), "resources.json")
+	body, _ := json.Marshal(map[string]any{"resources": []map[string]any{
+		{"name": "a", "path": "/a", "scope": "files", "upstream-command": []string{"/bin/sh", script}},
+		{"name": "b", "path": "/b", "scope": "mail", "upstream-command": []string{"/bin/sh"}, "stdio-isolation-paths": []string{shared + ":rw"}},
+	}})
+	if err := os.WriteFile(file, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadResourcesFile(t, stdioAuthEnv(t), file)
+	_, _, err := planIsolation(cfg, &cfg.Resources[0].Upstream, testHost(t, 9))
+	want := "the argument " + script + " is named as a script (.js), which is inside " + shared + ", which BYWARD_RESOURCES_FILE: resource b: stdio-isolation-paths lists read-write"
+	if err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("%v, want a refusal starting %q", err, want)
+	}
+}
+
+// A link loop ends the walk at the cap instead of running forever (a confined process could make one
+// between the command's resolution and the check).
+func TestALinkLoopEndsTheWalkForCodeUnderAReadWritePath(t *testing.T) {
+	dir := resolved(t, t.TempDir())
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	for link, target := range map[string]string{a: b, b: a} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := reachedEntries(a); !slices.Contains(got, a) || !slices.Contains(got, b) {
+		t.Errorf("reached %v, want both links", got)
+	}
+}
+
+// shortDir is a new directory with a short path, resolved, for a Unix socket (t.TempDir's can exceed
+// the 104 bytes macOS allows).
+func shortDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "byw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return resolved(t, d)
+}
+
+// listenUnix leaves a Unix socket at p with mode 0755, as a server's bind under umask 022 does.
+func listenUnix(t *testing.T, p string) string {
+	t.Helper()
+	l, err := net.Listen("unix", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // G302: the execute bits are what the rows check
+		t.Fatal(err)
+	}
+	return p
 }
 
 // linkTo is a new symbolic link to p.
@@ -451,10 +767,7 @@ func TestACommandInsideBywardsOwnPathsIsRefusedInEveryMode(t *testing.T) {
 				if err := os.Mkdir(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				cmd := filepath.Join(dir, "server")
-				if err := os.WriteFile(cmd, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // G306: an executable the test runs
-					t.Fatal(err)
-				}
+				cmd := executableIn(t, dir, "server")
 				cfg := isolationCfg(t, mode)
 				// on's own refusal would advise listing the directory, which would then be refused too.
 				want := "overlaps " + resolved(t, h.tempDir) + " (byward's temporary directory, TMPDIR), so isolation cannot allow it"

@@ -178,6 +178,21 @@ What changed in each byward release, for the operators who run it. The format fo
   of a header the proxy, the transport or MCP relies on. An upstream's `Clear-Site-Data` could clear
   byward's own cookies in a browser-based client; it is now dropped.
 
+- **A slow refresh no longer delays other users' refreshes, or a revocation** ([#1176](https://github.com/byward-dev/byward/issues/1176)).
+  Refreshes took one of 64 locks and held it while the IdP answered, so a slow IdP made refreshes of
+  unrelated grants queue behind each other, and a request kept waiting after its client had gone. Each
+  grant now has a lock of its own. A refresh still waiting for it when its client goes away is
+  recorded as 499, and one waiting when byward shuts down is answered 503, without asking the IdP. A
+  reused refresh token, or a refresh by a denied or refused client, now revokes the grant at once
+  instead of after a refresh of it in flight; that refresh then gets no usable token.
+
+- **A slow IdP no longer shortens the refresh grace** ([#1176](https://github.com/byward-dev/byward/issues/1176)).
+  `BYWARD_REFRESH_GRACE` ran from the start of the refresh that rotated the token, not from the
+  rotation. When the IdP took 10 seconds, a client that retried a lost answer 25 seconds after the
+  rotation was past the default 30 seconds, and its grant was revoked. The grace now runs from the
+  rotation. With `BYWARD_REFRESH_GRACE=0s`, two refreshes of one token at the same moment could also
+  both succeed on one replica; the second is now a reuse, which revokes the grant.
+
 - **A client that stops reading an answer holds its handler for 30 seconds at most** ([#1191](https://github.com/byward-dev/byward/pull/1191), [#1171](https://github.com/byward-dev/byward/issues/1171)).
   Over HTTP/2, with TLS at byward, a client that granted no flow-control window held every handler
   answering it, the metadata, consent pages and refusals included, for as long as it liked. Every

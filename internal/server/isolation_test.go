@@ -24,7 +24,7 @@ import (
 // a directory of the test's own.
 func testHost(t *testing.T, abi int) isolationHost {
 	t.Helper()
-	return isolationHost{abi: func() (int, error) { return abi, nil }, resolve: filepath.EvalSymlinks, tempDir: t.TempDir(),
+	return isolationHost{abi: func() (int, error) { return abi, nil }, filter: func() error { return nil }, resolve: filepath.EvalSymlinks, tempDir: t.TempDir(),
 		lookup: func(k string) (string, bool) {
 			if k == "PATH" {
 				return "/usr/bin:/bin", true
@@ -113,7 +113,7 @@ func TestWithoutLandlockAutoFailsDoctorAndOnRefusesNamingTheCause(t *testing.T) 
 	}
 }
 
-// Startup and doctor report the ABI with the metadata no ABI covers (#1166), and one line for each
+// Startup and doctor report the ABI with the seccomp filter (#1183), and one line for each
 // gap the ABI leaves open (decision 8).
 func TestTheRunningABIIsReportedWithEachGapItLeavesOpen(t *testing.T) {
 	// The lines of decision 8, as a log search finds them.
@@ -140,9 +140,9 @@ func TestTheRunningABIIsReportedWithEachGapItLeavesOpen(t *testing.T) {
 		if err != nil || iso == nil {
 			t.Fatalf("ABI %d: %v", c.abi, err)
 		}
-		pass := "stdio upstream processes are isolated with Landlock (ABI " + strconv.Itoa(c.abi) + "), which leaves file metadata open: an upstream process can change the mode and times of files it cannot read"
+		pass := "stdio upstream processes are isolated with Landlock (ABI " + strconv.Itoa(c.abi) + "), and a seccomp filter refuses changes to file mode, owner, times and extended attributes"
 		if findings[0].status != doctor.Pass || findings[0].message != pass {
-			t.Errorf("ABI %d: first finding %+v, want a pass naming the ABI and the metadata it leaves open", c.abi, findings[0])
+			t.Errorf("ABI %d: first finding %+v, want a pass naming the ABI and the seccomp filter", c.abi, findings[0])
 		}
 		var gaps []string
 		for _, f := range findings[1:] {
@@ -715,6 +715,115 @@ func TestACommandOutsideTheRulesIsAddedUnderAutoAndRefusedUnderOn(t *testing.T) 
 	cfg.Resources[0].Upstream.StdioIsolationPaths = []config.IsolationPath{{Path: filepath.Dir(cmd)}, {Path: filepath.Dir(script)}, {Path: data}}
 	if _, findings, err := planIsolation(cfg, &cfg.Resources[0].Upstream, testHost(t, 9)); err != nil || len(findings) != 1 {
 		t.Fatalf("with all three listed: %v, findings %+v; want a start with only the pass", err, findings)
+	}
+}
+
+// Where seccomp(2) is refused the launcher starts nothing, as it never runs a command without its
+// filter (#1183): startup says so instead of the pass, and on refuses to start.
+func TestARefusedSeccompFilterFailsThePlanNamingTheContainersProfile(t *testing.T) {
+	h := testHost(t, 9)
+	h.filter = func() error { return syscall.EPERM }
+	const why = "cannot be installed (operation not permitted), as where the container's seccomp profile refuses the seccomp system call"
+	iso, findings, err := planIsolationFor(t, "auto", h)
+	if err != nil || iso == nil {
+		t.Fatalf("auto: isolation %v, error %v; want a start that stays isolated", iso, err)
+	}
+	if f := findings[0]; f.status != doctor.Fail || f.setting != "BYWARD_STDIO_ISOLATION" || !strings.HasPrefix(f.message, "no stdio upstream process can start: ") ||
+		!strings.Contains(f.message, why) || !strings.Contains(f.fix, "allow the seccomp system call") || !strings.Contains(f.fix, "set BYWARD_STDIO_ISOLATION_FILE_METADATA to allow") {
+		t.Errorf("auto: first finding %+v, want a failure naming the profile and the fix", f)
+	}
+	for _, f := range findings {
+		if f.status == doctor.Pass {
+			t.Errorf("auto: %+v still says processes are isolated", f)
+		}
+	}
+	if _, _, err := planIsolationFor(t, "on", h); err == nil || !strings.HasPrefix(err.Error(), "BYWARD_STDIO_ISOLATION is on, but ") || !strings.Contains(err.Error(), why) ||
+		!strings.Contains(err.Error(), "set BYWARD_STDIO_ISOLATION_FILE_METADATA to allow") {
+		t.Errorf("on: %v, want a refusal naming the profile and the setting that needs no filter", err)
+	}
+	if _, findings, err := planIsolationFor(t, "off", h); err != nil || len(findings) != 1 || findings[0].status != doctor.Warn {
+		t.Errorf("off: %+v, %v; want only the off warning", findings, err)
+	}
+}
+
+// An upstream allowed to change file metadata has no seccomp filter (#1183): the plan warns, naming the
+// upstream, its setting and what it can do, claims no filter, and needs none, so a container that
+// refuses seccomp(2) does not stop it. Without Landlock there is no isolation for it to loosen.
+func TestAllowingFileMetadataIsAWarningNamingTheUpstreamAndNeedsNoFilter(t *testing.T) {
+	const can = "may change file metadata: its processes can make byward's key and secret files readable, or unreadable, to other users of this machine"
+	for _, mode := range []string{"auto", "on"} {
+		for _, allow := range []bool{true, false} {
+			cfg := isolationCfg(t, mode)
+			u := &cfg.Resources[0].Upstream
+			if allow {
+				u.StdioIsolationFileMetadata = "allow"
+			}
+			cmd := executable(t, "npx") // it installs at start: a warning only where the filter breaks that
+			u.Command, u.StdioIsolationPaths = []string{cmd}, []config.IsolationPath{{Path: filepath.Dir(cmd)}}
+			h := testHost(t, 9)
+			if allow {
+				h.filter = func() error { return syscall.EPERM }
+			}
+			iso, findings, err := planIsolation(cfg, u, h)
+			if err != nil || iso.AllowFileMetadata != allow {
+				t.Fatalf("%s, allow %v: isolation %+v, error %v", mode, allow, iso, err)
+			}
+			if findings[0].status != doctor.Pass || strings.Contains(findings[0].message, "seccomp") == allow {
+				t.Errorf("%s, allow %v: first finding %+v, want a pass that names the filter only where there is one", mode, allow, findings[0])
+			}
+			if len(findings) != 2 {
+				t.Fatalf("%s, allow %v: findings %+v, want the pass and one warning", mode, allow, findings)
+			}
+			w := findings[1]
+			if named := w.setting == "BYWARD_STDIO_ISOLATION_FILE_METADATA" && strings.HasPrefix(w.message, "stdio upstream npx "+can); w.status != doctor.Warn || named != allow {
+				t.Errorf("%s, allow %v: warning %+v", mode, allow, w)
+			}
+		}
+	}
+	cfg := isolationCfg(t, "auto")
+	cfg.Resources[0].Upstream.StdioIsolationFileMetadata = "allow"
+	h := testHost(t, 0)
+	h.abi = func() (int, error) { return 0, syscall.ENOSYS }
+	if iso, findings, err := planIsolation(cfg, &cfg.Resources[0].Upstream, h); err != nil || iso != nil || len(findings) != 1 || !strings.Contains(findings[0].message, "run without isolation") {
+		t.Errorf("without Landlock: %+v, %+v, %v; want only the Landlock failure", iso, findings, err)
+	}
+}
+
+// npx and uvx install the server at every start, which the seccomp filter makes fail (#1183): the
+// plan warns, naming the command's setting, under auto and on alike, and only for those two.
+func TestACommandRunThroughNpxOrUvxIsAWarningUnderIsolation(t *testing.T) {
+	for _, tc := range []struct {
+		launcher string
+		warns    bool
+	}{{"npx", true}, {"uvx", true}, {"node", false}, {"uv", false}, {"npx.sh", false}} {
+		for _, mode := range []string{"auto", "on"} {
+			cfg := isolationCfg(t, mode)
+			cmd := executable(t, tc.launcher)
+			cfg.Resources[0].Upstream.Command = []string{cmd, "-y", "server"}
+			cfg.Resources[0].Upstream.StdioIsolationPaths = []config.IsolationPath{{Path: filepath.Dir(cmd)}} // on refuses a command no rule allows
+			_, findings, err := planIsolation(cfg, &cfg.Resources[0].Upstream, testHost(t, 9))
+			if err != nil {
+				t.Fatalf("%s under %s: %v", tc.launcher, mode, err)
+			}
+			var warned []isolationFinding
+			for _, f := range findings {
+				if strings.Contains(f.message, "installs the server at every start") {
+					warned = append(warned, f)
+				}
+			}
+			switch {
+			case !tc.warns && len(warned) > 0:
+				t.Errorf("%s under %s: warned %+v", tc.launcher, mode, warned)
+			case tc.warns && (len(warned) != 1 || warned[0].status != doctor.Warn || warned[0].setting != "BYWARD_UPSTREAM_COMMAND" ||
+				!strings.HasPrefix(warned[0].message, "the stdio upstream's command runs "+tc.launcher+",") || !strings.Contains(warned[0].fix, "install the server in the image")):
+				t.Errorf("%s under %s: findings %+v, want one warning naming %s and BYWARD_UPSTREAM_COMMAND", tc.launcher, mode, findings, tc.launcher)
+			}
+		}
+	}
+	cfg := isolationCfg(t, "off") // no filter, no install failure: only the off warning
+	cfg.Resources[0].Upstream.Command = []string{executable(t, "npx")}
+	if _, findings, _ := planIsolation(cfg, &cfg.Resources[0].Upstream, testHost(t, 9)); len(findings) != 1 || strings.Contains(findings[0].message, "npx") {
+		t.Errorf("off: findings %+v, want only the off warning", findings)
 	}
 }
 

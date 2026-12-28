@@ -8,6 +8,9 @@
 //	closestdin    close stdin, print "closed", then hang: a write to the process then fails
 //	child         start a grandchild in the same process group, print its PID
 //	detach        start a grandchild in its own session (outside the group), print its PID
+//	rawsyscall N  make system call N with every argument invalid (all bits set), print its errno
+//	detachtree    start a grandchild in its own session that starts a great-grandchild in another,
+//	              print both PIDs
 //	block         print "blocking", then never read stdin again
 //	pause         print "paused", then read no stdin until SIGUSR1
 //	crash         exit with status 3
@@ -72,6 +75,17 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "sleep" {
 		signal.Ignore(syscall.SIGTERM)
+		hang()
+	}
+	if len(os.Args) > 1 && os.Args[1] == "detachsleep" { // detachtree's child
+		signal.Ignore(syscall.SIGTERM)
+		c := detachedCmd("sleep")
+		c.Stderr = os.Stderr
+		if err := c.Start(); err != nil {
+			fmt.Println("error " + err.Error())
+		} else {
+			fmt.Println(c.Process.Pid)
+		}
 		hang()
 	}
 	if len(os.Args) > 1 && os.Args[1] == "token" { // a child asking the token socket
@@ -175,14 +189,15 @@ func main() {
 			}
 			reply(strconv.Itoa(c.Process.Pid))
 		case "detach":
-			c := exec.Command(os.Args[0], "sleep") //nolint:gosec // G204: re-runs this test binary
+			c := detachedCmd("sleep")
 			c.Stdout, c.Stderr = os.Stdout, os.Stderr
-			c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			if err := c.Start(); err != nil {
 				reply("error " + err.Error())
 				continue
 			}
 			reply(strconv.Itoa(c.Process.Pid))
+		case "detachtree":
+			reply(detachTree())
 		case "token":
 			reply(askToken())
 		case "tokenchild":
@@ -228,6 +243,15 @@ func main() {
 			reply(askTokenAt(arg))
 		case "nonewprivs":
 			reply(noNewPrivs())
+		case "rawsyscall": // the call numbered arg, every argument invalid; answers its errno
+			nr, err := strconv.ParseUint(arg, 0, 32) // every call number, x32's included, fits 32 bits
+			if err != nil {
+				reply("error " + err.Error())
+				continue
+			}
+			const bad = ^uintptr(0)
+			_, _, e := syscall.Syscall6(uintptr(nr), bad, bad, bad, bad, bad, bad)
+			reply(strconv.Itoa(int(e)))
 		case "kill":
 			pid, err := strconv.Atoi(arg)
 			if err == nil {
@@ -291,6 +315,33 @@ func readN(n string) {
 	}
 	fmt.Fprintf(os.Stderr, "rest %d %q\n", len(rest), last)
 	hang()
+}
+
+// detachedCmd is this binary run in mode, in a session of its own; the caller sets its pipes and
+// starts it.
+func detachedCmd(mode string) *exec.Cmd {
+	c := exec.Command(os.Args[0], mode) //nolint:gosec // G204: re-runs this test binary
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return c
+}
+
+// detachTree starts a child in a session of its own that starts a grandchild in another, and
+// answers "CHILD GRANDCHILD", their PIDs.
+func detachTree() string {
+	c := detachedCmd("detachsleep")
+	c.Stderr = os.Stderr
+	out, err := c.StdoutPipe()
+	if err != nil {
+		return "error " + err.Error()
+	}
+	if err := c.Start(); err != nil {
+		return "error " + err.Error()
+	}
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		return "error " + err.Error()
+	}
+	return strconv.Itoa(c.Process.Pid) + " " + strings.TrimSpace(line)
 }
 
 // hang blocks forever. A bare select{} would let the runtime's deadlock detector end the
@@ -587,7 +638,7 @@ func serveMCP() {
 			os.Exit(3)
 		case "closestdout":
 			_ = os.Stdout.Close()
-		case "open", "tokenat":
+		case "open", "chmod", "tokenat":
 			text, _ := probeTool(m.Method, m.Params)
 			result(m.ID, text)
 		case "relink":
@@ -964,7 +1015,7 @@ func tokenFromChild() string {
 	return strings.TrimSuffix(string(out), "\n")
 }
 
-// probeTool is what the probe tool name (-tools) answers with args: env, open or tokenat, as the
+// probeTool is what the probe tool name (-tools) answers with args: env, open, chmod or tokenat, as the
 // methods of the same names; ok is false for any other tool.
 func probeTool(name string, args json.RawMessage) (text string, ok bool) {
 	var p struct{ Path string }
@@ -978,6 +1029,8 @@ func probeTool(name string, args json.RawMessage) (text string, ok bool) {
 			_ = f.Close()
 		}
 		return outcome(err), true
+	case "chmod":
+		return outcome(os.Chmod(p.Path, 0o666)), true //nolint:gosec // G302: as the chmod command
 	case "tokenat":
 		return askTokenAt(p.Path), true
 	}

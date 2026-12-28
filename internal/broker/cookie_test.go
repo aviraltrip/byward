@@ -8,7 +8,6 @@ import (
 	"go/types"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -130,22 +129,24 @@ func TestEveryCookieTheBrokerSetsIsNamedInCookieNames(t *testing.T) {
 // is the one file that assigns them.
 func TestOnlySetCookieWritesACookie(t *testing.T) {
 	root := filepath.Join("..", "..") // the repository: internal/ and cmd/
-	for _, p := range gosource.Tree(t, root) {
+	seen := false                     // setCookie's own call: without it the scan has gone blind
+	for _, f := range gosource.Read(t, root) {
+		p, src := f.Rel, f.Src
 		if p == "internal/broker/cookie.go" {
+			seen = bytes.Contains(src, []byte("http.SetCookie("))
 			continue
 		}
 		patterns := []string{"http.SetCookie(", `.Set("Set-Cookie"`, `.Add("Set-Cookie"`, `["Set-Cookie"] =`}
 		if p == "internal/upstream/relay/relay.go" {
 			patterns = patterns[:3] // dropOwnSetCookies puts back the upstream's own
 		}
-		src, err := os.ReadFile(filepath.Join(root, p)) //nolint:gosec // G304: this repository's own sources
-		if err != nil {
-			t.Fatal(err)
-		}
 		for _, s := range patterns {
 			if bytes.Contains(src, []byte(s)) {
 				t.Errorf("%s writes a cookie (%s) outside the broker's setCookie", p, s)
 			}
 		}
+	}
+	if !seen {
+		t.Error("the scan does not see internal/broker/cookie.go call http.SetCookie: it went blind, or the call moved and this test should say so")
 	}
 }

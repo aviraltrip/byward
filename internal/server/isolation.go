@@ -25,6 +25,7 @@ import (
 // isolationHost is the host as the isolation plan sees it; tests replace it.
 type isolationHost struct {
 	abi     func() (int, error)          // isolation.ABI
+	filter  func() error                 // isolation.FilterAvailable
 	resolve func(string) (string, error) // filepath.EvalSymlinks
 	tempDir string                       // the parent of every session directory
 	lookup  func(string) (string, bool)  // byward's environment, for the command's PATH and the OTLP client key
@@ -33,7 +34,7 @@ type isolationHost struct {
 
 // hostIsolation is the running host.
 var hostIsolation = func() isolationHost {
-	return isolationHost{abi: isolation.ABI, resolve: filepath.EvalSymlinks, tempDir: os.TempDir(), lookup: os.LookupEnv, goos: runtime.GOOS}
+	return isolationHost{abi: isolation.ABI, filter: isolation.FilterAvailable, resolve: filepath.EvalSymlinks, tempDir: os.TempDir(), lookup: os.LookupEnv, goos: runtime.GOOS}
 }
 
 // isolationFinding is one line the plan reports: logged at every start (a pass at INFO, the rest at
@@ -70,9 +71,10 @@ func isolationResults(findings []isolationFinding) []doctor.Result {
 	return out
 }
 
-// metadataGap ends the pass line: Landlock handles no metadata rights at any ABI (#1166), so the
-// line that says processes are isolated names it.
-const metadataGap = "which leaves file metadata open: an upstream process can change the mode and times of files it cannot read"
+// metadataFilter ends the pass line: Landlock handles no metadata rights at any ABI, so the
+// launcher's seccomp filter refuses changes to mode, owner, times and extended attributes (#1183),
+// and the line that says processes are isolated names it.
+const metadataFilter = "and a seccomp filter refuses changes to file mode, owner, times and extended attributes"
 
 // The ABI gaps of decision 8, each reported at every start where the running ABI leaves it open.
 var abiGaps = []struct {
@@ -138,11 +140,20 @@ func planIsolation(cfg *config.Config, u *config.Upstream, h isolationHost) (*st
 			message: "stdio upstream processes run without isolation, because Landlock is unavailable: " + cause,
 			fix:     "run byward on a Linux kernel with Landlock (5.13 or later, with landlock in its LSM list), or set it to off to accept running without isolation (docs/how-to/stdio-upstream.md)"}}, nil
 	}
+	allowsMetadata := u.StdioIsolationFileMetadata == "allow"
+	var filterErr error
+	if !allowsMetadata {
+		filterErr = h.filter()
+	}
+	fix := filterFix + ", or set " + cfg.ValuesOfUpstream(u).NameAsGiven("stdio-isolation-file-metadata") + " to allow, which needs no filter"
+	if filterErr != nil && u.StdioIsolation == "on" {
+		return nil, nil, fmt.Errorf("%s is on, but %s: %s", modeName, filterRefused(filterErr), fix)
+	}
 	own, err := ownPaths(cfg, h)
 	if err != nil {
 		return nil, nil, err
 	}
-	iso := &stdio.Isolation{}
+	iso := &stdio.Isolation{AllowFileMetadata: allowsMetadata}
 	var findings []isolationFinding
 	for _, p := range u.StdioIsolationPaths {
 		r, err := h.resolve(p.Path)
@@ -183,7 +194,22 @@ func planIsolation(cfg *config.Config, u *config.Upstream, h isolationHost) (*st
 			findings = append(findings, underDefault(o, d.Path, modeName))
 		}
 	}
-	findings = append([]isolationFinding{{status: doctor.Pass, message: "stdio upstream processes are isolated with Landlock (ABI " + strconv.Itoa(abi) + "), " + metadataGap}}, findings...)
+	first := isolationFinding{status: doctor.Pass, message: "stdio upstream processes are isolated with Landlock (ABI " + strconv.Itoa(abi) + ")"}
+	if !allowsMetadata {
+		first.message += ", " + metadataFilter
+	}
+	if filterErr != nil { // the launcher never runs a command without the filter
+		first = isolationFinding{status: doctor.Fail, setting: modeName, fix: fix + " (docs/how-to/stdio-upstream.md)",
+			message: "no stdio upstream process can start: " + filterRefused(filterErr)}
+	}
+	findings = append([]isolationFinding{first}, findings...)
+	if allowsMetadata {
+		findings = append(findings, isolationFinding{status: doctor.Warn, setting: cfg.ValuesOfUpstream(u).NameAsGiven("stdio-isolation-file-metadata"),
+			message: "stdio upstream " + stdioName(u) + " may change file metadata: its processes can make byward's key and secret files readable, or unreadable, to other users of this machine, though they cannot read them",
+			fix:     "build what needs it, such as a venv or a git clone, into the image, and remove the setting (docs/how-to/stdio-upstream.md)"})
+	} else if f, ok := installsAtStart(cfg, u); ok {
+		findings = append(findings, f)
+	}
 	for _, g := range abiGaps {
 		if abi < g.below {
 			findings = append(findings, isolationFinding{status: doctor.Warn, message: g.line, setting: modeName,
@@ -191,6 +217,26 @@ func planIsolation(cfg *config.Config, u *config.Upstream, h isolationHost) (*st
 		}
 	}
 	return iso, findings, nil
+}
+
+// filterRefused says why the launcher cannot install its seccomp filter, and filterFix what to do.
+func filterRefused(err error) string {
+	return "the seccomp filter for upstream processes cannot be installed (" + err.Error() + "), as where the container's seccomp profile refuses the seccomp system call"
+}
+
+const filterFix = "allow the seccomp system call in the container's seccomp profile, as Docker's default profile does"
+
+// installsAtStart is the warning for a command run through npx or uvx under isolation: each installs
+// the server into the process's HOME at every start, and the seccomp filter refuses the metadata
+// changes the install makes (#1183), so the process fails to start.
+func installsAtStart(cfg *config.Config, u *config.Upstream) (isolationFinding, bool) {
+	launcher := filepath.Base(u.Command[0])
+	if launcher != "npx" && launcher != "uvx" {
+		return isolationFinding{}, false
+	}
+	return isolationFinding{status: doctor.Warn, setting: cfg.ValuesOfUpstream(u).CommandNameAsGiven(),
+		message: "the stdio upstream's command runs " + launcher + ", which installs the server at every start; under isolation that install fails, as the seccomp filter refuses the file metadata changes it makes",
+		fix:     "install the server in the image and run it directly (docs/how-to/stdio-upstream.md)"}, true
 }
 
 // nestedUnderReadWrite refuses an extra path that is a read-write one or inside it, in every mode

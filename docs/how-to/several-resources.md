@@ -133,7 +133,7 @@ A resource is stdio when it gives `upstream-command` instead of `upstream-url`:
 ```
 
 - **One process per user per resource,** never shared with another user or another resource. Each
-  resource has its own timeouts, `stdio-isolation` and `stdio-isolation-paths`, and its process gets
+  resource has its own timeouts, `stdio-isolation`, `stdio-isolation-paths` and `stdio-isolation-file-metadata`, and its process gets
   only its own resource's downstream token from the token socket ([stdio upstream](stdio-upstream.md)).
 - **The caps are checked in order:** the user's processes across every resource
   (`BYWARD_STDIO_MAX_PROCESSES_PER_USER`, 8 by default), then the resource's own
@@ -157,7 +157,7 @@ timeouts and isolation (ADR-0036 §14):
 ```json
 {"name": "tools", "path": "/mcp", "stdio-max-processes-per-resource": "40", "upstreams": [
   {"name": "files", "upstream-command": ["/usr/local/bin/files-mcp"], "upstream-env-file": "files.env"},
-  {"name": "notes", "upstream-command": ["uvx", "notes-mcp"]},
+  {"name": "notes", "upstream-command": ["/usr/local/bin/notes-mcp"]},
   {"name": "weather", "upstream-url": "http://weather:9000/mcp"}]}
 ```
 

@@ -1,6 +1,6 @@
 # ADR-0003: Upstream kinds — HTTP relay; stdio processes never shared between users
 
-- Status: Accepted; amended by ADR-0025, 2026-12-04 (#182), 2026-12-05 (#846), 2026-12-06 (#851), 2026-12-27 (#1166), 2026-12-27 (#1165) and 2026-12-27 (#1198); amended by ADR-0035; amended by ADR-0036
+- Status: Accepted; amended by ADR-0025, 2026-12-04 (#182), 2026-12-05 (#846), 2026-12-06 (#851), 2026-12-27 (#1166), 2026-12-27 (#1165), 2026-12-27 (#1198) and 2026-12-28 (#1183); amended by ADR-0035; amended by ADR-0036
 - Date: 2026-11-05
 - Issue: #2 (F1)
 
@@ -302,7 +302,7 @@ in the issue's Evidence section.
 | byward's `/proc/<pid>/environ` | ptrace READ | **closed** | **closed** | no |
 | byward's fds | READ; ATTACH | **closed** | **closed** | `pidfd_getfd` only |
 | byward's memory | ATTACH | **closed** | **closed** | **closed** (byward is the parent, not a descendant) |
-| Writing outside its own `{session_dir}` (and the `:rw` extra paths) | filesystem | **closed** for contents; `truncate(2)` only from ABI 3; metadata stays open (below) | no | no |
+| Writing outside its own `{session_dir}` (and the `:rw` extra paths) | filesystem | **closed** for contents; `truncate(2)` only from ABI 3; metadata by the seccomp filter (amendment 2026-12-28) | no | no |
 | Another process's token socket | `connect(2)`, then the descendant check | refused from ABI 9; the descendant check refuses on every host | no | no |
 | Signals to byward or another process | `kill_ok_by_cred` | **closed** from ABI 6 | no | no |
 
@@ -311,21 +311,23 @@ Left open by every layer:
   pass no ptrace check (`fs/proc/base.c`), so a process can see another's command line, a
   `{session_dir}` path among it. Command lines hold no secrets: the startup log already shows them.
 - **The network**, loopback included (decision 1).
-- **File metadata** (#1166). Landlock handles no metadata rights at any ABI. A process can still
-  `stat`, `chmod`, `utime` and `chown` (to its own uid and groups) a file it cannot read or write,
-  byward's key directory and secret files included.
-  - `chmod 0777` on the key directory or `0666` on a secret file makes byward refuse its next
-    start (`token.LoadKeyRing`, `secretfile.Check`). Until that start, other local uids can read them.
-  - It fails closed: a key planted afterwards is not loaded.
-  - A read-only mount closes it: the change fails, and both checks pass a read-only mount.
-    Mount the keys and secret files read-only.
-  - The start line names it. The seccomp filter that refuses these calls is #1183.
-- **A descendant that calls `setsid`** (#1166). byward kills process groups (`kill(-pid)`), so a
-  descendant in its own session outlives `Shutdown`, the idle stop and every other stop, outside
-  the process caps. It stays in its process's Landlock domain, so it reads nothing more than its
-  process could. A container's PID 1 exiting ends it, and so does stopping a systemd unit under
-  `KillMode=mixed` (the deploy guide's setting) or `control-group`. A reaper for such descendants
-  is #1183.
+- **`stat` of a file it cannot read.** Landlock handles no metadata rights, and the seccomp filter
+  (amendment 2026-12-28) refuses changes only: a process still sees a file's mode, owner, size and
+  times. Changing them, byward's keys or another user's `{session_dir}` included, is closed (#1183),
+  except for an upstream whose `stdio-isolation-file-metadata` is `allow`.
+- **Inode flags of a file it can open** (`chattr`, the `FS_IOC_SETFLAGS` and `FS_IOC_FSSETXATTR`
+  ioctls). The seccomp filter does not look at `ioctl`, so a process can set flags such as
+  `noatime` or `sync` on its own files and on a file of byward's uid under a read-only path. The
+  ioctls need the file open, so byward's keys and another user's `{session_dir}` stay out of reach;
+  `file_setattr(2)` (Linux 6.17), which sets the same flags by path, is refused. The immutable and
+  append-only flags need `CAP_LINUX_IMMUTABLE`.
+- **A descendant that leaves its process group** (`setsid`, `setpgid`), until byward shuts down.
+  byward kills process groups (`kill(-pid)`), so the idle stop and every other stop of its process
+  leave it running, outside the process caps. It stays in its process's Landlock domain, so it reads
+  nothing more than its process could. On Linux, byward's shutdown ends it (amendment
+  2026-12-28). When the shutdown's deadline passes, or a second stop signal ends byward at once,
+  byward tries for 100 ms and can miss one; a container's PID 1 exiting, or stopping a systemd unit
+  under `KillMode=mixed` (the deploy guide's setting) or `control-group`, ends that one.
 - **Abstract Unix sockets below ABI 6.**
 - **In `auto`, one of byward's own paths under a default path** (decision 5): that file or
   directory stays readable by every upstream process. If it is the temporary directory, every
@@ -403,6 +405,10 @@ on 6.12, RHEL 9.7 and 10, Debian 13, COS 133, Bottlerocket on 6.12 and later.
   - the filesystem server needs its data directory.
 
   mcp-server-git was not tested.
+
+  _Amended 2026-12-28 (#1183):_ npx and uvx that install the server at the process's start no longer
+  start: the seccomp filter refuses the metadata changes their install makes. Installed in the
+  image and run directly, the same servers start.
 - A server that reads files elsewhere fails with `EACCES` until the operator names the path. The docs
   list the servers above and say how to find the path.
 - Each process start adds one exec of byward's own binary. Its cost is to be measured in the
@@ -428,3 +434,96 @@ on 6.12, RHEL 9.7 and 10, Debian 13, COS 133, Bottlerocket on 6.12 and later.
 - **go-landlock's BestEffort mode.** Rejected: it degrades silently.
 - **Making byward non-dumpable here.** Split out to #786: it protects byward's environment, fds and
   memory on every Linux host, Landlock or not, and needs no setting.
+
+## Amendment 2026-12-28 (a metadata filter and a child subreaper, #1183)
+
+#1166 named two gaps the Landlock amendment left: a process could change the metadata of any file
+of byward's uid it can name, and a descendant that left its process group outlived every stop. This
+amendment closes the first and, at shutdown, the second.
+
+1. **A seccomp filter for metadata changes.** The launcher installs it after
+   `landlock_restrict_self` and before the exec, on the same thread and under the same
+   `no_new_privs`, so the command runs under both from its first instruction, and so does every
+   process it starts. It refuses with `EPERM`, never `SIGSYS`, so a server that tries one fails
+   softly:
+   - `chmod`, `fchmod`, `fchmodat`, `fchmodat2`;
+   - `chown`, `fchown`, `fchownat`, `lchown`;
+   - `utime`, `utimes`, `utimensat`, `futimesat`;
+   - `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, and the `removexattr` family;
+   - `file_setattr` (Linux 6.17), which sets inode flags by path without opening the file;
+   - `io_uring_setup`, as io_uring sets extended attributes without a system call the filter sees.
+
+   arm64 has only the `*at` and descriptor forms; the filter names each arch's own numbers (x86-64
+   and arm64, byward's release arches). A call of another ABI, a 32-bit or x32 one, kills the
+   process: the filter's numbers are the 64-bit ones, and another ABI's numbers would pass it. On an
+   arch with no table the launcher refuses to run the command, as it never runs one unconfined. A
+   failed install is the launcher's failure step `seccomp`. A container's seccomp profile can refuse
+   `seccomp(2)` itself, and then no process can start: startup probes it, so `auto` warns and
+   `doctor` fails, naming the profile, and `on` refuses to start.
+2. **Every metadata change, the process's own files included.** seccomp sees no paths, so it cannot
+   allow `{session_dir}` and refuse byward's files. The cost, measured 2026-12-28 on arm64, kernel
+   7.0: npm's cache lock refreshes itself with `utimes`, so `npx -y` stops with `ECOMPROMISED`
+   ("Lock compromised"); uv sets permissions by path, so `uvx` stops with "Operation not
+   permitted". Installed in the image (`npm install -g`, `uv pip install`, `go build`), the same
+   servers start, and so does `go run pkg@version`. The stdio guide already advised installing the
+   server in the image, and `npx` and `uvx` re-download it into each process's own `HOME` at every
+   start. Startup and `doctor` warn when an isolated command runs `npx` or `uvx`. The same refusal
+   meets ordinary work in `{session_dir}` that changes a mode or a time by path: `git init` and
+   `git clone` (a `chmod` of `.git/config.lock`), `python -m venv`, `shutil.copy` and `copytree`,
+   Node's `fs.copyFile`, `fs.cp` and `fs.utimes`, `cp -p`, `tar -x`. The upgrade guide lists them.
+
+   So the refusal is a default with a way out, per upstream: `stdio-isolation-file-metadata`, `refuse`
+   or `allow`. Without it, the only way to run such a server would be `stdio-isolation` `off`, which
+   gives up Landlock too. `allow` installs no filter at all, as nothing in the rest of it does
+   anything on its own: `io_uring_setup` is refused only because io_uring sets extended attributes,
+   and another ABI's calls kill the process only because their numbers would pass the refusals.
+   io_uring's file opens go through Landlock either way. Such an upstream also starts where a
+   container's profile refuses `seccomp(2)`. Landlock, `no_new_privs` and the reaper stay the same.
+   The cost: its processes can change the mode and times of every file of byward's uid they can name,
+   without being able to open it. They can make byward's keys and secret files readable to other users
+   of the machine, or unreadable to byward, whose next start then fails; and they can do the same to
+   another user's `{session_dir}`, of any upstream. Startup and `doctor` warn while it is `allow`. It
+   is refused with `stdio-isolation` `off`, and on a host without Landlock, where `auto` isolates
+   nothing, it changes nothing. The first choice stays to build what the server needs, such as a venv
+   or a clone, into the image.
+3. **A child subreaper.** byward's main calls `prctl(PR_SET_CHILD_SUBREAPER)`, so a descendant
+   whose parent ends becomes byward's child, not PID 1's. Not in `run`: a test binary runs `run`
+   and starts children of its own. One `stdio.Reaper` per process registers every process a Manager
+   starts, under the lock its scans take, so os/exec alone waits for those; any other child of
+   byward is an orphan. A child byward had before the Reaper was made, by PID and start time, is no
+   upstream's, such as a helper the entrypoint script starts before it execs byward: it is reaped
+   when it exits and never killed. What is reparented to byward later is taken for an upstream's, so
+   as PID 1 byward's stop also ends what `docker exec` or that helper leaves behind. On each `SIGCHLD` it reaps the orphans that exited, so none stays a zombie.
+   At `Shutdown`, once every process is Done, it kills every orphan, waits for each, and looks again,
+   since an orphan's own descendants become byward's as it dies; it returns when a look finds none,
+   or at the shutdown's deadline.
+   The kernel reparents a process's children before the process can be reaped, so by Done every
+   descendant of a process that left its group is already byward's.
+4. **What stays open.**
+   - A descendant that left its group still outlives its own process's idle stop and every stop
+     before shutdown: once reparented it names no process it belonged to.
+   - At the shutdown's deadline, and on a second stop signal, byward does not wait for exits. It
+     kills every child it has, looks again every 2 ms for what their end hands to it, and stops after
+     100 ms or when none is alive; what is left then, or is not byward's yet, goes to PID 1. This
+     takes no lock: an earlier version waited for the one the reaping holds, and could miss every
+     orphan when children exited all the time. A pidfd opened before the process is checked keeps a
+     reused PID from being signalled; without pidfds (before Linux 5.3, or refused by a seccomp
+     profile), only a PID reused between the check and the signal could be.
+   - A descendant that keeps starting a child and exiting can outrun the shutdown's kill loop, which ends
+     one generation per look and waits for it. Seen only with byward and the descendant on one CPU: there
+     it outran 3 stops of 4. Such a stop takes the shutdown's whole time, and what is left then goes to
+     PID 1. `descendants` in the log counts what was killed or reaped, not what was left.
+   - macOS has no subreaper; byward's darwin builds are for development.
+
+**Considered.**
+
+- **A cgroup per process, ended with `cgroup.kill`.** Rejected for now: it needs a delegated,
+  writable cgroup, which the default container runtimes do not give.
+- **Allowing the descriptor forms only** (`fchmod`, `utimensat` with a NULL path). Rejected.
+  Measured, it lets Node's `fs.copyFile` and `touch` of an existing file work, but not `npx -y`,
+  `uvx`, `git init`, `git clone`, `venv`, `shutil.copy` or `cp -p`, which change metadata by path. It
+  would also let a process change the mode of a file of byward's uid that it may only read.
+- **seccomp user notification, with byward checking each path.** Rejected: a path checked in
+  another process can change before the call runs.
+- **Refusing metadata changes always, without a setting.** Rejected once measured: it breaks not only
+  installs at start but `git`, `venv` and ordinary copies, and pushed those servers to no isolation.

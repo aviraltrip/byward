@@ -3,7 +3,6 @@
 package main
 
 import (
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,8 +43,7 @@ func TestBywardIsNotDumpableAfterAnyCommand(t *testing.T) {
 
 // A stdio upstream process cannot read byward's environment or memory, or see what byward's fds
 // are (security invariant 20, #786), while it still reads its own environment and byward's stat.
-// The upstream writes what it could read and stays. Launching byward and starting its upstream
-// follow TestASecondSignalEndsTheProcessAndItsUpstreamAtOnce (stop_test.go).
+// The upstream writes what it could read and stays.
 //
 // Isolation is off: Landlock would also deny the reads (a process cannot ptrace outside its own
 // domain), so under auto this would pass without the dumpable guarantee, which holds in every mode.
@@ -58,14 +56,7 @@ r() { if e=$("$@" 2>&1 >/dev/null); then echo ok; else case $e in *"ermission de
   echo "stat=$(r cat /proc/$p/stat)"; echo "own=$(r cat /proc/self/environ)"; } > "$0.part" && mv "$0.part" "$0"
 exec sleep 1000`
 	cmd := exec.Command(os.Args[0], "--", "/bin/sh", "-c", probe, out) //nolint:gosec // G204: this test binary, run as byward
-	cmd.Env = append([]string{asMain + "=1", "PATH=" + os.Getenv("PATH"), "BYWARD_INSECURE_NO_AUTH=true", "BYWARD_STDIO_ISOLATION=off"},
-		without(serveEnv("http://127.0.0.1:8080/mcp", "127.0.0.1:0"), "BYWARD_UPSTREAM_URL=")...)
-	logs, listening := listenWatch()
-	cmd.Stderr = logs
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	_, logs := startByward(t, cmd, "BYWARD_STDIO_ISOLATION=off")
 	t.Cleanup(func() { // first: a SIGKILLed byward cannot stop its upstream, which runs in a process group of its own
 		if b, err := os.ReadFile(out + ".pid"); err == nil { //nolint:gosec // G304: the test's own temp file
 			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 1 {
@@ -73,16 +64,6 @@ exec sleep 1000`
 			}
 		}
 	})
-	addr := listening(t)
-	go func() { // starts the upstream process; never answered
-		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
-		req.Host = "127.0.0.1:8080"
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if res, err := http.DefaultClient.Do(req); err == nil {
-			_ = res.Body.Close()
-		}
-	}()
 	var got []byte
 	for deadline := time.Now().Add(10 * time.Second); got == nil; time.Sleep(20 * time.Millisecond) {
 		got, _ = os.ReadFile(out) //nolint:gosec // G304: the test's own temp file

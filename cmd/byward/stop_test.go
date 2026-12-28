@@ -75,26 +75,9 @@ func TestASecondSignalEndsTheProcessAndItsUpstreamAtOnce(t *testing.T) {
 				args = append([]string{"/bin/sh", "-c", `trap '' INT; exec "$0" "$@"`}, args...)
 			}
 			cmd := exec.Command(args[0], args[1:]...) //nolint:gosec // G204: this test binary, run as byward
-			cmd.Env = append([]string{asMain + "=1", "PATH=" + os.Getenv("PATH"), "BYWARD_INSECURE_NO_AUTH=true", "BYWARD_STDIO_ISOLATION_PATHS=" + pidDir + ":rw"},
-				without(serveEnv("http://127.0.0.1:8080/mcp", "127.0.0.1:0"), "BYWARD_UPSTREAM_URL=")...)
-			logs, listening := listenWatch()
-			cmd.Stderr = logs
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-			addr := listening(t)
-			go func() { // starts the upstream process; never answered, ended by the shutdown
-				req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
-				req.Host = "127.0.0.1:8080"
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Accept", "application/json, text/event-stream")
-				if res, err := http.DefaultClient.Do(req); err == nil {
-					_ = res.Body.Close()
-				}
-			}()
+			addr, _ := startByward(t, cmd, "BYWARD_STDIO_ISOLATION_PATHS="+pidDir+":rw")
 			upstream := 0
-			for deadline := time.Now().Add(10 * time.Second); upstream == 0; time.Sleep(20 * time.Millisecond) {
+			for deadline := time.Now().Add(10 * time.Second); upstream <= 1; time.Sleep(20 * time.Millisecond) {
 				if b, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // G304: the test's own temp file
 					upstream, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 				}
@@ -145,6 +128,36 @@ func TestASecondSignalEndsTheProcessAndItsUpstreamAtOnce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// startByward starts cmd, this test binary run as byward (asMain), without sign-in and with setting,
+// waits until it listens and sends it an initialize, which starts its stdio upstream's process. It
+// returns the public listener's address and byward's log, and kills byward when the test ends.
+func startByward(t *testing.T, cmd *exec.Cmd, setting string) (addr string, logs *logsink.Watch) {
+	t.Helper()
+	cmd.Env = append([]string{asMain + "=1", "PATH=" + os.Getenv("PATH"), "BYWARD_INSECURE_NO_AUTH=true", setting},
+		without(serveEnv("http://127.0.0.1:8080/mcp", "127.0.0.1:0"), "BYWARD_UPSTREAM_URL=")...)
+	logs, listening := listenWatch()
+	cmd.Stderr = logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	addr = listening(t)
+	go postInitialize(addr)
+	return addr, logs
+}
+
+// postInitialize sends byward at addr a legacy initialize, which starts its stdio upstream's process.
+// The upstreams of these tests never answer it, so it runs in a goroutine and ends with byward.
+func postInitialize(addr string) {
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if res, err := http.DefaultClient.Do(req); err == nil {
+		_ = res.Body.Close()
 	}
 }
 

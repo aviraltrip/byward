@@ -522,7 +522,7 @@ func TestEveryStdioSettingReachesTheAdapterItConfigures(t *testing.T) {
 	real, sessions, extra := hostIsolation, t.TempDir(), t.TempDir()
 	hostIsolation = func() isolationHost {
 		h := real()
-		h.abi, h.tempDir = func() (int, error) { return 8, nil }, sessions
+		h.abi, h.filter, h.tempDir = func() (int, error) { return 8, nil }, func() error { return nil }, sessions
 		return h
 	}
 	t.Cleanup(func() { hostIsolation = real })
@@ -535,8 +535,9 @@ func TestEveryStdioSettingReachesTheAdapterItConfigures(t *testing.T) {
 		observe func(built) any
 		want    any
 	}{
-		"upstream-command": {`["/bin/sh","-c","exit 0"]`, func(u built) any { return u.c.Command }, []string{"/bin/sh", "-c", "exit 0"}},
-		"stdio-isolation":  {"off", func(u built) any { return u.c.Isolation == nil }, true},
+		"upstream-command":              {`["/bin/sh","-c","exit 0"]`, func(u built) any { return u.c.Command }, []string{"/bin/sh", "-c", "exit 0"}},
+		"stdio-isolation":               {"off", func(u built) any { return u.c.Isolation == nil }, true},
+		"stdio-isolation-file-metadata": {"allow", func(u built) any { return u.c.Isolation != nil && u.c.Isolation.AllowFileMetadata }, true},
 		"stdio-isolation-paths": {extra + ":rw", func(u built) any {
 			if u.c.Isolation == nil {
 				return nil
@@ -594,6 +595,34 @@ func TestEveryStdioSettingReachesTheAdapterItConfigures(t *testing.T) {
 		if !walked[name] {
 			t.Errorf("the row for %s names no stdio upstream setting", name)
 		}
+	}
+}
+
+// A stdio upstream's Manager gets what processReaper gives, the process's one Reaper (#1183), which
+// ends the descendants that left their process group; in a test binary, which is no child
+// subreaper, there is none.
+func TestAStdioUpstreamsManagerGetsTheProcesssReaper(t *testing.T) {
+	if processReaper() != nil {
+		t.Fatal("a test binary has a Reaper: it would take the children other tests start for orphans")
+	}
+	shared := &stdio.Reaper{}
+	origReaper, origManager := processReaper, newStdio
+	var got []*stdio.Reaper
+	processReaper = func() *stdio.Reaper { return shared }
+	newStdio = func(c stdio.Config) (*stdio.Manager, error) { got = append(got, c.Reaper); return origManager(c) }
+	t.Cleanup(func() { processReaper, newStdio = origReaper, origManager })
+	env := append(stdioAuthEnv(t), "BYWARD_PUBLIC_URL=https://mcp.example.com/mcp", `BYWARD_UPSTREAM_COMMAND=["/bin/sh"]`)
+	cfg, _, err := config.Load(nil, env, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, up, _, err := buildMounts(context.Background(), cfg, make([]*unit, 1), nil, slog.New(slog.DiscardHandler), Observability{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { up.kill() })
+	if len(got) != 1 || got[0] != shared {
+		t.Fatalf("the Managers got %v, want the process's Reaper", got)
 	}
 }
 

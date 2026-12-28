@@ -1,8 +1,11 @@
 // Package isolation confines a stdio upstream process with Landlock (ADR-0003, amended 2026-12-04
 // for #182). byward starts its own binary again as a launcher (LaunchArg): the launcher restricts
 // itself to the process's rules and then execs the upstream command, so the restriction is in place
-// before any of the command's code runs. The PID stays the same through the exec. NonDumpable keeps
-// those processes, and any other of byward's uid, out of byward's own environment and memory (#786).
+// before any of the command's code runs. After Landlock it installs a seccomp filter that refuses
+// changes to file mode, owner, times and extended attributes (#1183), unless told not to. The PID stays the same through
+// the exec. NonDumpable keeps those processes, and any other of byward's uid, out of byward's own
+// environment and memory (#786); ChildSubreaper makes byward the parent of the descendants they
+// leave behind (#1183).
 package isolation
 
 import (
@@ -68,11 +71,18 @@ func DefaultRules() []Rule {
 	return rules
 }
 
+// allowMetadata, among the rules in Args, has the launcher install no seccomp filter. Without it the
+// launcher refuses metadata changes, so an argument lost on the way fails closed.
+const allowMetadata = "allow-file-metadata"
+
 // Args is the launcher's argument vector after its own program name: LaunchArg, the descriptor the
-// launcher reports a failure on (Failure), the rules, then -- and the command: the executable's path
-// and its whole argv, argv[0] included.
-func Args(errFD int, rules []Rule, path string, argv []string) []string {
+// launcher reports a failure on (Failure), allowMetadata if metadata, the rules, then -- and the
+// command: the executable's path and its whole argv, argv[0] included.
+func Args(errFD int, metadata bool, rules []Rule, path string, argv []string) []string {
 	out := []string{LaunchArg, strconv.Itoa(errFD)}
+	if metadata {
+		out = append(out, allowMetadata)
+	}
 	for _, r := range rules {
 		code := accessCodes[r.Access]
 		if r.Exact {
@@ -86,10 +96,11 @@ func Args(errFD int, rules []Rule, path string, argv []string) []string {
 
 // launch is a parsed launcher argument vector (Args, without LaunchArg).
 type launch struct {
-	errFD int
-	rules []Rule
-	path  string
-	argv  []string
+	errFD    int
+	metadata bool // the command may change file metadata: no seccomp filter
+	rules    []Rule
+	path     string
+	argv     []string
 }
 
 // parseArgs reads args. On an error, the returned launch still holds the report's descriptor when
@@ -112,6 +123,10 @@ func parseArgs(args []string) (launch, error) {
 			}
 			l.path, l.argv = rest[0], rest[1:]
 			return l, nil
+		}
+		if a == allowMetadata {
+			l.metadata = true
+			continue
 		}
 		code, path, _ := strings.Cut(a, ":")
 		r := Rule{Path: path}
@@ -170,6 +185,7 @@ const (
 	StepRule     = "rule"    // opening a rule's path, or landlock_add_rule
 	StepNoNew    = "nonewprivs"
 	StepRestrict = "restrict" // landlock_restrict_self
+	StepSeccomp  = "seccomp"  // installing the metadata filter (#1183)
 	StepExec     = "exec"     // execve of the command
 )
 

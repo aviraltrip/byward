@@ -155,6 +155,38 @@ user (an `aud` sent as a list let nobody sign in). Set it back to `sub`, the def
 claim your IdP identifies each user by, such as `oid`. Users keyed by the old claim sign in again
 under the new one. Run `byward check --offline` with the new release's image before you switch.
 
+## v0.10: an isolated stdio process cannot change file metadata
+
+Under stdio isolation (`BYWARD_STDIO_ISOLATION` `auto` with Landlock, or `on`), a seccomp filter
+refuses every change to a file's mode, owner, times and extended attributes with "operation not
+permitted" (#1183). A server installed at each start fails, as its install changes metadata:
+
+- `npx -y <package>` stops with `npm error code ECOMPROMISED` and `npm error Lock compromised`;
+- `uvx <package>` stops with `Operation not permitted (os error 1)`.
+
+Startup and `doctor` warn when an isolated command runs `npx` or `uvx`. Install the server in the
+image and run it directly, as the [stdio guide](stdio-upstream.md#6-container-image) shows:
+`npm install -g <package>@<version>`, `uv tool install <package>==<version>` (or `uv pip install`),
+or `go build`, then set the command to the installed program. A server that changes the metadata of
+its own files while it runs gets the same error, in `{session_dir}` too. Measured on Linux 7.0:
+
+| Fails | Works |
+|---|---|
+| `git init`, `git clone` ("chmod on …/config.lock failed") | `git config --file`; reading a repository |
+| `python -m venv`; `shutil.copy`, `copy2`, `copytree`; `os.chmod`, `os.utime` | `shutil.copyfile`; `pathlib.Path.touch` |
+| Node's `fs.copyFile`, `fs.cp`, `fs.utimes`, `fs.chmod` | `fs.writeFile` with a `mode`, `fs.rename`, `fs.mkdtemp` |
+| `cp -p`, `cp -a`, `tar -x`, `touch` of an existing file, `chmod` | `cp`, `mkdir`, `mv`, `sed -i`, writes |
+
+Try your server with v0.10 before you upgrade. A 32-bit or x32 program is killed at its first system
+call. If the container's seccomp profile refuses the `seccomp` system call, no process can start
+unless the setting below is `allow`, and startup and `doctor` say so.
+
+Build what the server needs, such as a venv or a clone, into the image. Where it must change file
+metadata while it runs, set `BYWARD_STDIO_ISOLATION_FILE_METADATA=allow`, per resource or gateway upstream
+in a resources file: its processes stay isolated by Landlock, but can then change the mode and times of
+byward's key and secret files and of other users' session directories
+([what that means](stdio-upstream.md#7-isolate-processes-from-each-other-and-from-byward)).
+
 ## v0.9.1: an http:// OTLP endpoint that asks for TLS stops startup
 
 With tracing on (`OTEL_TRACES_EXPORTER=otlp`), an `http://` endpoint in `OTEL_EXPORTER_OTLP_ENDPOINT`

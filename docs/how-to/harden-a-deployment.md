@@ -388,9 +388,9 @@ by /64. The budgets per endpoint: [rate limits](../reference/rate-limits.md#budg
       token revocation in flight can be lost.
 - [ ] Under systemd, set `KillMode=mixed`, so stdio upstreams are stopped by byward, not signalled
       all at once.
-- [ ] With a stdio upstream that starts children it does not wait for, run an init as PID 1
-      (`docker run --init`, Compose `init: true`), or its exited children stay as zombies
-      ([deploy](deploy.md#a-stdio-upstream-that-leaves-processes-behind)).
+- [ ] Up to v0.9, with a stdio upstream that starts children it does not wait for, run an init as
+      PID 1 (`docker run --init`, Compose `init: true`), or its exited children stay as zombies. From
+      v0.10 byward reaps them itself ([deploy](deploy.md#a-stdio-upstream-that-leaves-processes-behind)).
 
 ## Isolate stdio upstream processes
 
@@ -414,9 +414,12 @@ holds the user's downstream token, so byward warns at startup and in `doctor` wh
       `/etc`, `/opt` or `/usr`. Its warnings name the gaps of an old kernel (Landlock ABI below 9).
 - [ ] Keep byward's keys, secret files, store and `TMPDIR` out of `/etc`, `/opt` and `/usr`, which
       every isolated process can read. Mount secrets under a path such as `/run/secrets/byward/`.
-- [ ] Mount the keys and secret files read-only. Landlock leaves file metadata open, so an isolated
-      process can `chmod` them, and byward then refuses its next start
-      ([stdio how-to §7](stdio-upstream.md#7-isolate-processes-from-each-other-and-from-byward)).
+- [ ] Leave `BYWARD_STDIO_ISOLATION_FILE_METADATA` at `refuse`. A server that needs `allow` can change the
+      mode of byward's keys: mount the keys and secret files read-only, which stops that, or give the
+      server a byward deployment of its own.
+- [ ] Install each server in the image and run it directly. Under isolation, `npx` and `uvx` that
+      install the server at start fail, as the seccomp filter refuses the file metadata changes an
+      install makes ([stdio how-to §7](stdio-upstream.md#7-isolate-processes-from-each-other-and-from-byward)).
 - [ ] Give each server that reads files elsewhere only the paths it needs, in
       `BYWARD_STDIO_ISOLATION_PATHS`, with `:rw` only where it must write: every user's process shares
       such a path.

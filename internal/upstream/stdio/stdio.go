@@ -86,6 +86,9 @@ type Config struct {
 	DownstreamToken func(ctx context.Context, id Identity) tokensocket.DownstreamToken
 	// Isolation, when set, confines every process with Landlock (ADR-0003 as amended for #182).
 	Isolation *Isolation
+	// Reaper, when set, registers every process started and ends, at Shutdown, the descendants that
+	// left their process group (#1183). Every Manager of a process shares the one Reaper.
+	Reaper *Reaper
 }
 
 // Eviction is one process stopped to make room under a cap.
@@ -638,9 +641,11 @@ func (m *Manager) entriesLocked() []*entry {
 	return out
 }
 
-// Shutdown stops every process and waits for them, or for ctx. Get fails afterwards. When ctx
-// ends first, every process group still there is killed (SIGKILL), so none outlives the proxy on a
-// host; their exits are not waited for.
+// Shutdown stops every process and waits for them, or for ctx. Get fails afterwards. With a
+// Reaper, it then kills the descendants that left their process group and waits for them (#1183):
+// each became byward's child when its parent ended, before Done. When ctx ends first, every process
+// group still there is killed (SIGKILL), and with a Reaper every child of byward (killAllNow), so none
+// outlives the proxy on a host but what that misses; their exits are not waited for.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	m.closed = true
@@ -648,6 +653,7 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Unlock()
 	giveUp := func() error {
 		kill(entries)
+		m.killAllNow()
 		return ctx.Err()
 	}
 	for _, e := range entries {
@@ -670,13 +676,36 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 			return giveUp()
 		}
 	}
+	if err := m.killOrphans(ctx); err != nil {
+		return giveUp()
+	}
 	return nil
+}
+
+// killOrphans is the Reaper's killOrphans, logged.
+func (m *Manager) killOrphans(ctx context.Context) error {
+	n, err := m.cfg.Reaper.killOrphans(ctx)
+	m.logKilled(n)
+	return err
+}
+
+// killAllNow is the Reaper's killAllNow, logged.
+func (m *Manager) killAllNow() { m.logKilled(m.cfg.Reaper.killAllNow()) }
+
+// logKilled names no upstream: the Reaper is every Manager's, and the first to stop kills what any of
+// their processes left.
+func (m *Manager) logKilled(n int) {
+	if n > 0 {
+		m.cfg.Log.Info("killed upstream descendants outside their process group", "descendants", n)
+	}
 }
 
 // Kill ends every process group at once (SIGKILL), without waiting for the exits: for a stop that
 // cannot wait, such as a second stop signal (#710). Get fails afterwards, and a spawn under way, which
 // may already have its process, is waited for, up to the spawn timeout, so it is killed too. It
 // closes the Manager and waits for each start as Shutdown does, without the stop's grace periods.
+// With a Reaper it then kills byward's children, the other Managers' processes too, for up to
+// killNowFor (#1183): byward must be ending. A descendant that is not byward's by then is missed.
 func (m *Manager) Kill() {
 	m.mu.Lock()
 	m.closed = true
@@ -690,6 +719,7 @@ func (m *Manager) Kill() {
 		}
 	}
 	kill(entries)
+	m.killAllNow()
 }
 
 // kill kills the process group of every entry that has started.
@@ -831,10 +861,10 @@ func (m *Manager) spawn(ctx context.Context, id Identity, onExit func(), latest 
 	if iso != nil {
 		rules = iso.rules(dir)
 		launcher := iso.launcher()
-		cmd.Path, cmd.Args = launcher, append([]string{launcher}, isolation.Args(3, rules, m.cmd.path, cmd.Args)...)
+		cmd.Path, cmd.Args = launcher, append([]string{launcher}, isolation.Args(3, iso.AllowFileMetadata, rules, m.cmd.path, cmd.Args)...)
 		cmd.ExtraFiles = []*os.File{repW} // descriptor 3; the launcher closes it on exec
 	}
-	if err = m.start(cmd); err != nil {
+	if err = m.cfg.Reaper.start(cmd, m.start); err != nil {
 		return nil, fmt.Errorf("stdio: start %s: %w", m.cmd.name, m.cmd.startError(err))
 	}
 	_ = inR.Close()
@@ -854,6 +884,7 @@ func (m *Manager) spawn(ctx context.Context, id Identity, onExit func(), latest 
 	if err != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
+		m.cfg.Reaper.forget(cmd)
 		return nil, err
 	}
 
@@ -861,11 +892,13 @@ func (m *Manager) spawn(ctx context.Context, id Identity, onExit func(), latest 
 		log: m.log.With("process", cmd.Process.Pid, "user_key", id.Subject), clock: m.cfg.Clock,
 		idleFor: m.cfg.IdleTimeout, grace: m.cfg.KillGrace, maxMsg: m.cfg.MaxMessageBytes,
 	}
+	pid := cmd.Process.Pid
+	opts.reaped = func() { m.cfg.Reaper.forget(cmd) }
 	if sock != nil {
 		// Closed as soon as the process is reaped: a descendant that still holds its pipes must not
 		// keep a socket whose root's PID may already be reused.
-		opts.reaped = sock.Close
-		go sock.Serve(cmd.Process.Pid)
+		opts.reaped = func() { sock.Close(); m.cfg.Reaper.forget(cmd) }
+		go sock.Serve(pid)
 	}
 	return startProcess(cmd, inW, outR, errR, dir, opts, onExit), nil
 }

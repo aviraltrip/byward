@@ -26,7 +26,7 @@ func withABI(t *testing.T, abi func() (int, error)) {
 	real := hostIsolation
 	hostIsolation = func() isolationHost {
 		h := real()
-		h.abi, h.goos = abi, "linux"
+		h.abi, h.filter, h.goos = abi, func() error { return nil }, "linux"
 		return h
 	}
 	t.Cleanup(func() { hostIsolation = real })
@@ -115,7 +115,7 @@ func TestTheIsolationPlanReachesTheStartupLogCheckAndDoctor(t *testing.T) {
 // and in doctor, beside the pass.
 func TestWithLandlockThePassIsInformationAndEachGapAWarning(t *testing.T) {
 	withABI(t, func() (int, error) { return 5, nil })
-	const pass = "stdio upstream processes are isolated with Landlock (ABI 5), which leaves file metadata open: an upstream process can change the mode and times of files it cannot read"
+	const pass = "stdio upstream processes are isolated with Landlock (ABI 5), and a seccomp filter refuses changes to file mode, owner, times and extended attributes"
 	gaps := []string{
 		"an upstream process can signal byward and other upstream processes, and connect to abstract Unix sockets (Landlock ABI < 6)",
 		"an upstream process can connect to Unix sockets outside its rules (Landlock ABI < 9); token sockets still refuse other processes",
@@ -288,5 +288,41 @@ func TestAnUnisolatedUpstreamsCodeInAnIsolatedOnesReadWritePathIsRefusedByCheckA
 		if err == nil || !strings.Contains(err.Error(), "is named as a script (.js), which is inside "+shared) {
 			t.Errorf("%s: %v, want the refusal", surface, err)
 		}
+	}
+}
+
+// A gateway upstream's own stdio-isolation-file-metadata is its alone (#1183): the plan allows it for a,
+// and warns by a's name and a's own setting, while b beside it keeps the filter.
+func TestAGatewayUpstreamsFileMetadataSettingIsItsAloneAndNamedInTheWarning(t *testing.T) {
+	withABI(t, func() (int, error) { return 9, nil })
+	e := severalServerWith(t, severalOptions{stdio: true, gateway: true, keys: map[string]map[string]any{"a": {"stdio-isolation-file-metadata": "allow", "stdio-isolation": "auto"}, "b": {"stdio-isolation": "auto"}}})
+	planned := map[string]bool{}
+	for _, u := range e.cfg.Upstreams() {
+		planned[u.Name] = true
+		iso, findings, err := planIsolation(e.cfg, u, hostIsolation())
+		if err != nil {
+			t.Fatal(err)
+		}
+		allowed := u.Name == "a"
+		if iso.AllowFileMetadata != allowed {
+			t.Errorf("%s: file metadata allowed %v, want %v", u.Name, iso.AllowFileMetadata, allowed)
+		}
+		warned := slices.DeleteFunc(findings, func(f isolationFinding) bool { return !strings.Contains(f.message, "may change file metadata") })
+		if (len(warned) == 1) != allowed {
+			t.Fatalf("%s: warnings %+v, want one for a alone", u.Name, warned)
+		}
+		if allowed && (!strings.HasPrefix(warned[0].message, "stdio upstream a may change") || !strings.HasPrefix(warned[0].setting, "BYWARD_RESOURCES_FILE: resource ") || !strings.HasSuffix(warned[0].setting, "upstream a: stdio-isolation-file-metadata")) {
+			t.Errorf("the warning is %+v, want one naming upstream a and its setting", warned[0])
+		}
+		if !allowed { // where seccomp(2) is refused, the way out is b's own setting too
+			h := hostIsolation()
+			h.filter = func() error { return syscall.EPERM }
+			if _, findings, err := planIsolation(e.cfg, u, h); err != nil || len(findings) == 0 || findings[0].status != doctor.Fail || !strings.Contains(findings[0].fix, "upstream b: stdio-isolation-file-metadata to allow") {
+				t.Errorf("b with a refused filter: %+v, %v; want a failure whose fix names b's own setting", findings, err)
+			}
+		}
+	}
+	if !planned["a"] || !planned["b"] {
+		t.Fatalf("planned %v, want upstreams a and b", planned)
 	}
 }

@@ -32,6 +32,12 @@ const (
 	defaultMaxSessions = 1000
 )
 
+// eraDropFloor is how long after one drop of a 2025-11-25 verdict (dropLegacyVerdict) no other
+// counts: an upstream that refuses every initialize is probed at most once per floor rather than at
+// every request (#1205). It is fixed, not a backoff:
+// unlike Config.RetryMax, which bounds the waits of failing retries (retry.go), it times no retry.
+const eraDropFloor = 30 * time.Second
+
 // maxControlBytes bounds an answer to a message of the adapter's own: the probe, initialize, the
 // initialized notification, an answer to the upstream's request, and a DELETE.
 const maxControlBytes = 1 << 20
@@ -73,6 +79,8 @@ type upstreamState struct {
 	mu                   sync.Mutex
 	verdict              era
 	verdictAt            time.Time
+	droppedAt            time.Time                                    // the last drop of a 2025-11-25 verdict that counted
+	probing              *eraProbe                                    // the probe running, which the requests that find no verdict meanwhile wait for
 	sessions             map[string]*legacySession                    // by caller (callerOf), and whether it declared elicitation (legacySession.key), or adoptKey for an adopted one
 	urlHash              string                                       // hashURL of the upstream's URL, which binds its sealed sessions
 	elicit               bool                                         // parks are on (Parks): a client that answers elicitation gets a session that declares it
@@ -108,25 +116,81 @@ type legacySession struct {
 	noStream      bool      // the upstream answered its GET 405 or 404: it offers no GET stream
 }
 
+// eraProbe is one probe of an upstream's era, which the requests that find no verdict while it runs
+// wait for rather than each probing (#1205); done closes once v and err are set. The pattern is
+// downstream.call's, idp.KeySet.running's and registration.cimdCall's, run here on the first
+// caller's own request rather than detached: the probe goes through that caller's admission and
+// token exchange, so only its verdict is shared, never its error.
+type eraProbe struct {
+	done chan struct{}
+	v    era
+	err  error
+}
+
+// errNoProbeAnswer is a probe's error until it ends: one that panicked never set another.
+var errNoProbeAnswer = errors.New("its era is unknown: the probe ended without an answer")
+
 // isLegacy reports whether the upstream speaks LegacyVersion, probing it when no verdict is kept.
 // A probe that gets no answer, an HTTP 5xx or an answer that says nothing of the era gives no
 // verdict, and is an error: the request finds the upstream unavailable, and the next one probes
-// again (§3 as amended: a verdict from an upstream that was down is never kept).
+// again (§3 as amended: a verdict from an upstream that was down is never kept). One probe runs at
+// a time: a request that finds one running waits for it, within its own context, and takes its
+// verdict. A probe that failed says nothing to the requests waiting for it: its caller may have
+// given up, or been refused on its own account (the probe goes through its admission and token
+// exchange), so each probes on its own, as every request did before #1205.
 func (st *upstreamState) isLegacy(c conn, req request) (bool, error) {
 	st.mu.Lock()
-	v, at := st.verdict, st.verdictAt
-	st.mu.Unlock()
+	v, at, p := st.verdict, st.verdictAt, st.probing
 	if v != eraUnknown && st.now().Sub(at) < st.eraFor {
+		st.mu.Unlock()
 		return v == eraLegacy, nil
 	}
-	v, err := st.probe(c, req)
-	if err != nil {
-		return false, err
+	if p != nil {
+		st.mu.Unlock()
+		select {
+		case <-p.done:
+		case <-req.r.Context().Done():
+			return false, fmt.Errorf("its era is unknown: %w", context.Cause(req.r.Context()))
+		}
+		if p.err == nil {
+			return p.v == eraLegacy, nil
+		}
+		p = &eraProbe{done: make(chan struct{}), err: errNoProbeAnswer} // on its own: never st.probing
+	} else {
+		p = &eraProbe{done: make(chan struct{}), err: errNoProbeAnswer}
+		st.probing = p
+		st.mu.Unlock()
 	}
-	st.mu.Lock()
-	st.verdict, st.verdictAt = v, st.now()
-	st.mu.Unlock()
-	return v == eraLegacy, nil
+	st.runProbe(c, req, p)
+	return p.v == eraLegacy, p.err
+}
+
+// runProbe probes for p, stores its verdict, and ends p, even when the probe panics: the requests
+// waiting for p then probe on their own.
+func (st *upstreamState) runProbe(c conn, req request, p *eraProbe) {
+	defer func() {
+		st.mu.Lock()
+		if p.err == nil {
+			st.verdict, st.verdictAt = p.v, st.now()
+		}
+		if st.probing == p {
+			st.probing = nil
+		}
+		st.mu.Unlock()
+		close(p.done)
+	}()
+	p.v, p.err = st.probe(c, req)
+}
+
+// refusedOutsideSession reports whether an HTTP status is how a 2025-11-25 server refuses a request
+// outside a session, 400, 404 or 405: the probe reads it as that era, and a 2025-11-25 initialize or
+// a Version request answered so as the other era's (initialize, conn.send).
+func refusedOutsideSession(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	}
+	return false
 }
 
 // gatewayInfo is the client info of the gateway's own requests to an upstream: its probe and its
@@ -150,13 +214,20 @@ func (st *upstreamState) probe(c conn, req request) (era, error) {
 	if err != nil {
 		return eraUnknown, err
 	}
-	w, err := c.captured(sub.WithContext(own(sub.Context())), maxControlBytes)
+	// The caller's query stays off the probe: it is not the caller's request, and an upstream may
+	// refuse a query, which would make it 2025-11-25 for every caller (#1205).
+	sub.URL.RawQuery, sub.URL.ForceQuery = "", false // ForceQuery is a bare "?"
+	ctx, byward := answer.WatchProxyAnswer(own(sub.Context()))
+	w, err := c.captured(sub.WithContext(ctx), maxControlBytes)
 	if err != nil {
 		return eraUnknown, fmt.Errorf("its era is unknown: %w", err)
 	}
-	switch w.status {
-	case http.StatusOK:
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+	if byward() { // a refusal of its caller's, the upstream's own 401 or 403 among them, or a timeout: nothing that tells its era
+		return eraUnknown, fmt.Errorf("its era is unknown: %w", errProxyAnswered)
+	}
+	switch {
+	case w.status == http.StatusOK:
+	case refusedOutsideSession(w.status):
 		return eraLegacy, nil
 	default:
 		return eraUnknown, fmt.Errorf("its era is unknown: it answered server/discover with HTTP %d", w.status)
@@ -183,7 +254,7 @@ func (st *upstreamState) probe(c conn, req request) (era, error) {
 // has none of. One the upstream ended falls back to a session of this replica's own, since the
 // sealed one cannot be replaced.
 func (st *upstreamState) send(c conn, req request, method string, params map[string]json.RawMessage, limit int64) (response, error) {
-	if e, ok := req.sealed[c.u.Name]; ok && !c.u.stdio() && e.URLHash == st.urlHash {
+	if e, ok := c.u.sealedIn(req.sealed); ok {
 		s, err := st.adopt(req, e.ID)
 		if err != nil {
 			return response{}, err
@@ -434,14 +505,18 @@ func (st *upstreamState) initialize(c conn, req request, s *legacySession, caps 
 	}
 	init := map[string]any{"protocolVersion": LegacyVersion, "capabilities": caps, "clientInfo": gatewayInfo}
 	id := s.nextID()
-	w, err := st.post(c, req.r.Context(), s, answer.Encode(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "method": "initialize", "params": init}))
+	ctx, byward := answer.WatchProxyAnswer(req.r.Context())
+	w, err := st.post(c, ctx, s, answer.Encode(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "method": "initialize", "params": init}))
 	if err != nil {
 		return err
 	}
+	if byward() { // as the probe's: nothing that tells the upstream refused a 2025-11-25 initialize as such
+		return fmt.Errorf("initialize: %w", errProxyAnswered)
+	}
 	if w.status != http.StatusOK {
-		switch w.status {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed: // as probe reads them
+		if refusedOutsideSession(w.status) {
 			st.dropLegacyVerdict()
+			return fmt.Errorf("%w: HTTP %d", errAnsweredAsVersion, w.status)
 		}
 		return fmt.Errorf("it answered initialize with HTTP %d", w.status)
 	}
@@ -451,17 +526,20 @@ func (st *upstreamState) initialize(c conn, req request, s *legacySession, caps 
 		switch errorCode(res.Error) {
 		case mcpmessage.CodeMethodNotFound, mcpmessage.CodeInvalidParams: // a method or params it does not take
 			st.dropLegacyVerdict()
+			err = fmt.Errorf("%w: a JSON-RPC error %d", errAnsweredAsVersion, errorCode(res.Error))
+		default:
+			err = errors.New("it answered initialize with an error")
 		}
-		err = errors.New("it answered initialize with an error")
 	}
 	var r struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
 	if err == nil && (json.Unmarshal(res.Result, &r) != nil || r.ProtocolVersion != LegacyVersion) {
+		err = fmt.Errorf("it answered initialize with protocol version %q, not %s", r.ProtocolVersion, LegacyVersion)
 		if r.ProtocolVersion == Version {
 			st.dropLegacyVerdict()
+			err = fmt.Errorf("%w: version %s", errAnsweredAsVersion, Version)
 		}
-		err = fmt.Errorf("it answered initialize with protocol version %q, not %s", r.ProtocolVersion, LegacyVersion)
 	}
 	if err == nil {
 		if err = st.postAck(c, req.r.Context(), s, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)); err != nil {
@@ -488,12 +566,39 @@ func (st *upstreamState) initialize(c conn, req request, s *legacySession, caps 
 // another HTTP status, another JSON-RPC error, another version, a refused initialized notification)
 // keeps it: one caller's failure cannot make every caller's next request probe, and fail when that
 // probe gets no verdict. A modern verdict another request stored meanwhile is kept.
+//
+// The refusal comes through the caller's own admission and token exchange, and a deploy can refuse
+// for a moment, while the verdict is every caller's (#1205). So the request whose initialize it
+// answered is sent as Version instead, within that request (errAnsweredAsVersion, conn.send), and
+// the verdict is dropped at once the first time, then at most once per eraDropFloor: an upstream
+// that refuses every initialize is so probed once per floor, and no caller fails a request because
+// another caller's probe found a verdict its own initialize contradicts.
 func (st *upstreamState) dropLegacyVerdict() {
 	st.mu.Lock()
-	if st.verdict == eraLegacy {
-		st.verdict = eraUnknown
+	if now := st.now(); st.verdict == eraLegacy && now.Sub(st.droppedAt) >= eraDropFloor {
+		st.verdict, st.droppedAt = eraUnknown, now
 	}
 	st.mu.Unlock()
+}
+
+// errProxyAnswered is a request of the gateway's own that byward answered itself, not the upstream
+// (answer.WatchProxyAnswer).
+var errProxyAnswered = errors.New("byward answered it itself")
+
+// errAnsweredAsVersion is a 2025-11-25 initialize answered as a 2026-07-28 server answers one
+// (dropLegacyVerdict). The request it was opening a session for is sent as Version instead
+// (conn.send), which runs nothing twice: the request was not sent at all, or once, in a session the
+// upstream answered 404 for, as ended, and so did not run it (send). Without the refusal that request
+// would have been sent again too, in the session reopened.
+var errAnsweredAsVersion = errors.New("it answered initialize as a 2026-07-28 server")
+
+// sealedIn is u's entry in a 2025-11-25 client's sealed sessions (sessionState.Up, request.sealed),
+// when it names u's URL as it is now: a session sealed for another URL is never sent to u, and a
+// stdio upstream, with no URL, has none (§10, §14). upstreamState.send adopts it, and answerUpstream
+// routes a client's answer into it.
+func (u Upstream) sealedIn(sealed map[string]sealedSession) (sealedSession, bool) {
+	e, ok := sealed[u.Name]
+	return e, ok && !u.stdio() && u.st != nil && e.URLHash == u.st.urlHash
 }
 
 // call sends one request in s and reads its answer as it streams, passing on or answering any request

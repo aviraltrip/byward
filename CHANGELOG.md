@@ -171,6 +171,24 @@ What changed in each byward release, for the operators who run it. The format fo
   no client capabilities. A 2025-11-25 `initialize` answered as a 2026-07-28 server would (HTTP 400 or
   404, and defensively 405, method not found, invalid params or the 2026-07-28 version) drops the
   verdict, so the next request probes again; any other failure keeps it.
+- **One caller, or an upstream refusing every `initialize`, no longer makes the gateway probe an upstream's era at each request** ([#1220](https://github.com/byward-dev/byward/pull/1220), [#1205](https://github.com/byward-dev/byward/issues/1205)).
+  A session sealed for a 2025-11-25 client declared its client's own `elicitation` values, so a
+  caller declaring `"form":"junk"` to a strict upstream had its `initialize` refused, dropping the
+  era every caller shares; and an upstream that refused every `initialize` was probed again at each
+  request, as were concurrent requests each. The sealed session now declares each mode the client
+  declared as `{}`. One probe runs at a time, and the requests that find no era meanwhile wait for
+  it. A request whose 2025-11-25 `initialize` an upstream answers as a 2026-07-28 server would is
+  sent as 2026-07-28 instead, within that request, and the era every caller shares is dropped at
+  most once per 30 seconds: such an upstream is probed once per 30 seconds, and neither a caller it
+  refuses alone nor a moment's refusal makes another caller's request fail. An answer byward gave in
+  the upstream's place, such as one user's On-Behalf-Of refusal or its 200 for an upstream's 401 or
+  403, no longer decides an upstream's era for every caller, nor does a query one caller sends:
+  `server/discover` carries none. **After upgrading, a 2025-11-25 upstream that answers
+  `server/discover` with 401 or 403 every time is unavailable:** byward used to take that answer for
+  a 2025-11-25 server's. Let the request reach the server, or have whatever refuses it (a
+  gateway or firewall that allows only the methods it knows) answer it 400, 404 or 405. **So is an
+  upstream of either version that answers 401 or 403 without a key in the client's query:** have it
+  take the key in a header, and configure that as its [upstream credential](docs/how-to/upstream-credential.md).
 
 - **A header the proxy relies on, spelled with `_`, never reaches the upstream, nor an upstream's `Clear-Site-Data` the client** ([#1199](https://github.com/byward-dev/byward/pull/1199), [#1175](https://github.com/byward-dev/byward/issues/1175)).
   An upstream that folds `_` into `-`, such as Python's `wsgiref`, read `Mcp_Session_Id` as the

@@ -773,6 +773,78 @@ func TestAHiddenPromptOrResourceIsWarnedOfAndAuditedOnce(t *testing.T) {
 	}
 }
 
+// An upstream's 401 or 403 to the era probe says nothing of its era, though its relay answers the
+// probe 200 with an error of byward's (ADR-0025): no verdict is kept, so the upstream is never sent a
+// 2025-11-25 initialize, and the next list finds it 2026-07-28 (ADR-0036 §3, #1205).
+func TestAnUpstreamsRefusalOfTheEraProbeDecidesNoEra(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			e := severalServerWith(t, severalOptions{gateway: true})
+			access, _ := e.tokenFor(gatewayResource)
+			var refused atomic.Bool
+			answering := gatewayUpstream(&atomic.Bool{}, gatewayTools["b"])
+			e.ups[resourceB].Handler = func(w http.ResponseWriter, r *http.Request) {
+				if refused.CompareAndSwap(false, true) { // its first request, the probe
+					w.WriteHeader(status)
+					return
+				}
+				answering(w, r)
+			}
+			readAnswer(t, e.modern(access, "tools/list", ""))
+			if got := readAnswer(t, e.modern(access, "tools/list", "")).toolNames(); !slices.Equal(got, []string{"a_x", "b_y"}) {
+				t.Errorf("after the refused probe: tools %v, want a_x and b_y", got)
+			}
+			if n := len(methodRequests(e.ups[resourceB], "initialize")); n != 0 {
+				t.Errorf("b was sent %d 2025-11-25 initializes, want none", n)
+			}
+			if n := len(methodRequests(e.ups[resourceB], "server/discover")); n != 2 {
+				t.Errorf("b was probed %d times, want 2: the refused probe stored no verdict", n)
+			}
+		})
+	}
+}
+
+// Through the real relay, the era probe carries no query of the caller's, while the caller's own
+// requests keep it, a 2025-11-25 session's initialize included: a server may read its settings there
+// (ADR-0036 §3, #1205).
+func TestTheEraProbeCarriesNoneOfTheCallersQuery(t *testing.T) {
+	const query = "tenant=a"
+	for _, tc := range []struct {
+		name     string
+		upstream http.HandlerFunc
+		own      []string // the caller's own requests
+	}{
+		{"2026-07-28", gatewayUpstream(&atomic.Bool{}, gatewayTools["b"]), []string{"tools/list"}},
+		{"2025-11-25", (&fakelegacy.Upstream{Tool: "y"}).ServeHTTP, []string{"initialize", "tools/list"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := severalServerWith(t, severalOptions{gateway: true})
+			access, _ := e.tokenFor(gatewayResource)
+			e.ups[resourceB].Handler = tc.upstream
+			h := mcpHeader(access)
+			h.Set("MCP-Protocol-Version", gateway.Version)
+			h.Set("Mcp-Method", "tools/list")
+			w := e.rpcWith(gatewayResource+"?"+query, h, `{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"`+gateway.Version+`"}}}`)
+			if got := readAnswer(t, w).toolNames(); !slices.Contains(got, "b_y") {
+				t.Fatalf("tools %v, want b_y among them", got)
+			}
+			probes := methodRequests(e.ups[resourceB], "server/discover")
+			if len(probes) != 1 {
+				t.Fatalf("%d probes, want 1", len(probes))
+			}
+			if q := probes[0].RawQuery; q != "" {
+				t.Errorf("the probe carried the query %q, want none", q)
+			}
+			for _, method := range tc.own {
+				got := methodRequests(e.ups[resourceB], method)
+				if len(got) != 1 || got[0].RawQuery != query {
+					t.Errorf("%s: %d requests, want 1, with the caller's query %q", method, len(got), query)
+				}
+			}
+		})
+	}
+}
+
 // A left-out upstream is listed again in the background through its own relay, with its own
 // identity assertion, and once it answers, its tools are called again without a new tools/list
 // (ADR-0036 §5).

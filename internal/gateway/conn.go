@@ -59,7 +59,12 @@ func (c conn) send(req request, method string, params map[string]json.RawMessage
 	if legacy, err := c.u.st.isLegacy(c, req); err != nil {
 		return response{}, err
 	} else if legacy { // a 2025-11-25 upstream, in a session of the caller's own (ADR-0036 §3)
-		return c.u.st.send(c, req, method, params, limit)
+		res, err := c.u.st.send(c, req, method, params, limit)
+		if !errors.Is(err, errAnsweredAsVersion) {
+			return res, err
+		}
+		// its own initialize was answered as a 2026-07-28 server answers one: it is sent as Version
+		// instead (#1205)
 	}
 	sub, err := c.request(req, method, params, name)
 	if err != nil {

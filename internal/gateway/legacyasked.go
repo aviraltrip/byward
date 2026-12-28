@@ -24,8 +24,11 @@ import (
 // replica holds anything for it.
 
 // upstreamCaps are the capabilities a session sealed for a 2025-11-25 client declares to its upstream:
-// the client's own elicitation, its form and url modes as the client declared them, and nothing else.
-// Sampling and roots are never offered (§3).
+// the client's own elicitation, and of its form and url modes those the client declared (any value,
+// as canElicit reads a 2026-07-28 client's), each as {}, and nothing else. Sampling and roots are never offered (§3). The client's
+// own values are never sent: 2025-11-25 defines no member of either mode, and a value a strict
+// upstream refuses would fail the sealed initialize and drop the era verdict every caller shares
+// (#1205).
 func upstreamCaps(client json.RawMessage) map[string]json.RawMessage {
 	var caps map[string]json.RawMessage
 	if json.Unmarshal(client, &caps) != nil {
@@ -37,8 +40,8 @@ func upstreamCaps(client json.RawMessage) map[string]json.RawMessage {
 	}
 	kept := map[string]json.RawMessage{}
 	for _, mode := range []string{"form", "url"} {
-		if v, ok := modes[mode]; ok {
-			kept[mode] = v
+		if _, ok := modes[mode]; ok {
+			kept[mode] = json.RawMessage(`{}`)
 		}
 	}
 	e, _ := json.Marshal(kept)
@@ -242,10 +245,10 @@ func (g *Gateway) answerUpstream(w http.ResponseWriter, r *http.Request, st sess
 			u = v
 		}
 	}
-	e, sealed := st.Up[name]
-	// the sealed entry's check, as upstreamState.send's; and an upstream that no longer serves the
-	// caller is never reached, not even through a session sealed before (invariant 26)
-	if !ok || u.st == nil || !sealed || e.URLHash != u.st.urlHash || !g.serves(r, name) {
+	e, sealed := u.sealedIn(st.Up)
+	// an upstream that no longer serves the caller is never reached, not even through a session
+	// sealed before (invariant 26)
+	if !ok || !sealed || !g.serves(r, name) {
 		writeJSON(w, http.StatusBadRequest, answer.Error(nil, mcpmessage.CodeInvalidRequest, "Invalid Request: this server sent no request to answer"))
 		return
 	}

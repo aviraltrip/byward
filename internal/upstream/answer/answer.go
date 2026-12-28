@@ -96,3 +96,26 @@ func ListenComplete(id json.RawMessage) []byte {
 	return Encode(map[string]any{"jsonrpc": "2.0", "id": id,
 		"result": map[string]any{"resultType": "complete", "_meta": map[string]any{"io.modelcontextprotocol/subscriptionId": id}}})
 }
+
+// proxyAnswerKey marks a request whose sender asked to learn whether byward answered it itself
+// rather than its upstream (WatchProxyAnswer).
+type proxyAnswerKey struct{}
+
+// MarkProxyAnswer records, for a request whose sender asked (WatchProxyAnswer), that byward answers
+// it itself, not its upstream: a refusal decided before relaying (relay.Answer), an upstream refusal
+// (401, 403) the relay rewrites or relays as 200 (ADR-0025), a timeout, or a request its stdio
+// process exited on. Such an answer says nothing of the upstream's era, nor that it refused an
+// initialize (#1205). The stdio bridge's 400 for a process its own probe found to be 2025-11-25 is
+// not marked: it tells the era.
+func MarkProxyAnswer(ctx context.Context) {
+	if ours, ok := ctx.Value(proxyAnswerKey{}).(*atomic.Bool); ok {
+		ours.Store(true)
+	}
+}
+
+// WatchProxyAnswer returns ctx for a request whose answer by byward itself proxyAnswer then reports
+// (MarkProxyAnswer).
+func WatchProxyAnswer(ctx context.Context) (_ context.Context, proxyAnswer func() bool) {
+	ours := &atomic.Bool{}
+	return context.WithValue(ctx, proxyAnswerKey{}, ours), ours.Load
+}

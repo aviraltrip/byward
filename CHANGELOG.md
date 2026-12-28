@@ -113,6 +113,16 @@ What changed in each byward release, for the operators who run it. The format fo
   signing key, or, under `GODEBUG=fips140=only`, holds a key with an `x5c` chain, so a key set
   sign-in cannot read no longer passes doctor.
 
+### Changed
+
+- **A gateway call whose `requestState` resumes nothing is audited as a failure** ([#1222](https://github.com/byward-dev/byward/pull/1222), [#1184](https://github.com/byward-dev/byward/issues/1184)).
+  Its `mcp_request_handled` record had `outcome` `success`; one answered at another replica than the
+  one holding its call also named the upstream it never reached. It now has `outcome` `failure`,
+  `reason` `request_state_unreadable` (tampered with, sealed by another key, or another gateway
+  resource's), `request_state_other_caller`, `request_state_other_tool` or `request_state_expired`,
+  and no upstream. An alert on `mcp_request_handled` failures now also counts these refusals. The
+  client's answer, a `-32602` over HTTP 200, is unchanged. Not breaking: the record gains information.
+
 ### Security
 
 - **A gateway resource's cached lists age out, and its once-only warnings are capped** ([#1208](https://github.com/byward-dev/byward/pull/1208), [#1169](https://github.com/byward-dev/byward/issues/1169)).

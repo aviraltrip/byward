@@ -229,35 +229,41 @@ func refusedState(out map[string]any) string {
 
 // A requestState of byward's resumes only the call it names, for the caller it was given to: another
 // caller's, another tool's or another method's, a tampered one, or one a gateway without parks gets,
-// is -32602 with its reason over HTTP 200, and no upstream is asked anything. The parked call still
-// waits for its own client.
+// is -32602 with its reason over HTTP 200, and no upstream is asked anything. StateRefused is told
+// the call's kind and that reason, once, for the audit (#1184); a malformed answer or the call's own
+// is no state refusal. The parked call still waits for its own client.
 func TestAStateResumesOnlyItsOwnCallersCall(t *testing.T) {
 	clock := fakeclock.New(time.Now())
 	l := &fakelegacy.Upstream{Ask: "elicitation/create"}
-	g := legacyUpGateway(t, clock, l, withParks(t, clock))
+	g, ev := legacyUpGatewayEvents(t, clock, l, withParks(t, clock))
 	state := park(t, g, "tid:oid")
 	tampered := state[:len(state)-2] + map[bool]string{true: "AA", false: "AB"}[strings.HasSuffix(state, "AB")]
-	noParks := legacyUpGateway(t, clock, l)
+	noParks, noParksEv := legacyUpGatewayEvents(t, clock, l)
 	for _, c := range []struct {
 		name    string
 		g       http.Handler
+		ev      *events
 		subject string
 		method  string
 		params  string
 		reason  string
+		told    string
 	}{
-		{"another caller", g, "tid:other", "tools/call", resumeParams(state, "1"), StateOtherCaller},
-		{"another tool", g, "tid:oid", "tools/call", strings.Replace(resumeParams(state, "1"), "l_x", "a_x", 1), StateOtherCall},
-		{"another method", g, "tid:oid", "prompts/get", resumeParams(state, "1"), StateOtherCall},
-		{"a tampered state", g, "tid:oid", "tools/call", resumeParams(tampered, "1"), StateUnreadable},
-		{"a state that is not one", g, "tid:oid", "tools/call", resumeParams("byw_rs_x", "1"), StateUnreadable},
-		{"a gateway without parks", noParks, "tid:oid", "tools/call", resumeParams(state, "1"), StateUnreadable},
+		{"another caller", g, ev, "tid:other", "tools/call", resumeParams(state, "1"), StateOtherCaller, "tool other_caller"},
+		{"another tool", g, ev, "tid:oid", "tools/call", strings.Replace(resumeParams(state, "1"), "l_x", "a_x", 1), StateOtherCall, "tool other_tool"},
+		{"another method", g, ev, "tid:oid", "prompts/get", resumeParams(state, "1"), StateOtherCall, "prompt other_tool"},
+		{"a tampered state", g, ev, "tid:oid", "tools/call", resumeParams(tampered, "1"), StateUnreadable, "tool unreadable"},
+		{"a state that is not one", g, ev, "tid:oid", "tools/call", resumeParams("byw_rs_x", "1"), StateUnreadable, "tool unreadable"},
+		{"a gateway without parks", noParks, noParksEv, "tid:oid", "tools/call", resumeParams(state, "1"), StateUnreadable, "tool unreadable"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			sent := len(l.SentFrom(0))
 			code, out := postAs(c.g, "user", c.subject, c.method, c.params, time.Time{}, elicits(`{}`))
 			if reason := refusedState(out); code != http.StatusOK || reason != c.reason {
 				t.Errorf("answered %d %v, want 200 and -32602 with reason %s", code, out, c.reason)
+			}
+			if got := c.ev.takeStateRefused(); !slices.Equal(got, []string{c.told}) {
+				t.Errorf("StateRefused was told %q, want [%s]", got, c.told)
 			}
 			if len(l.SentFrom(sent)) != 0 {
 				t.Errorf("the upstream was sent %d requests, want none", len(l.SentFrom(sent)))
@@ -273,6 +279,9 @@ func TestAStateResumesOnlyItsOwnCallersCall(t *testing.T) {
 	}
 	if text := answerText(served(g, "tid:oid", "tools/call", resumeParams(state, "1"), elicits(`{}`))); !strings.HasPrefix(text, "s1:x:") || !strings.Contains(text, `"n":1`) {
 		t.Errorf("the caller's own answer, after the refusals, answered %s; want the call's result", text)
+	}
+	if got := ev.takeStateRefused(); len(got) != 0 {
+		t.Errorf("StateRefused was told %q of malformed answers and the call's own, want nothing", got)
 	}
 }
 
@@ -411,7 +420,7 @@ func TestAClientThatCannotAnswerIsNeverAskedAndItsSessionDeclaresNoElicitation(t
 			if len(l.Caps) != 1 || l.Caps[0] != c.declared {
 				t.Errorf("sessions declared %v, want one declaring %s", l.Caps, c.declared)
 			}
-			if got := ev.refusals(); !slices.Equal(got, []string{"l elicitation/create not_declared"}) {
+			if got := ev.recorded(&ev.refused); !slices.Equal(got, []string{"l elicitation/create not_declared"}) {
 				t.Errorf("refusals told %v, want the one elicitation, not declared", got)
 			}
 		})
@@ -437,7 +446,7 @@ func TestACallersParkedCallsAreCappedAndAnotherCallerStillParks(t *testing.T) {
 			if !strings.Contains(text, `"code":-32602`) || !strings.Contains(text, "too many calls waiting") {
 				t.Errorf("a's call past its cap answered %s; want the upstream's result, its elicitation refused with -32602", text)
 			}
-			if got := ev.refusals(); !slices.Equal(got, []string{"l elicitation/create park_cap"}) {
+			if got := ev.recorded(&ev.refused); !slices.Equal(got, []string{"l elicitation/create park_cap"}) {
 				t.Errorf("refusals told %v, want one park_cap", got)
 			}
 			l.Lock()

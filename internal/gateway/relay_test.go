@@ -42,9 +42,17 @@ func withRelay(t *testing.T, clock *fakeclock.Clock, ring *token.KeyRing, relay 
 // first parks the calls, the second gets their answers.
 func replicas(t *testing.T, clock *fakeclock.Clock, l http.Handler, relay store.Relay, edit ...func(*Config)) (owner, other *Gateway) {
 	t.Helper()
+	owner, other, _ = replicasEvents(t, clock, l, relay, edit...)
+	return owner, other
+}
+
+// replicasEvents is replicas and the events the second, waiting replica tells.
+func replicasEvents(t *testing.T, clock *fakeclock.Clock, l http.Handler, relay store.Relay, edit ...func(*Config)) (owner, other *Gateway, ev *events) {
+	t.Helper()
 	ring := legacyRing(t)
 	both := append([]func(*Config){withRelay(t, clock, ring, relay)}, edit...)
-	return legacyUpGateway(t, clock, l, both...), legacyUpGateway(t, clock, l, both...)
+	other, ev = legacyUpGatewayEvents(t, clock, l, both...)
+	return legacyUpGateway(t, clock, l, both...), other, ev
 }
 
 // requestID is a request edit: its JSON-RPC id is id, not postID's 7.
@@ -165,7 +173,7 @@ func TestAnAnswerTheReplicaHoldingItsCallNeverTakesIsTakenBack(t *testing.T) {
 	ring := legacyRing(t)
 	owner := legacyUpGateway(t, clock, l, withRelay(t, clock, ring, relay), func(c *Config) { c.Lifetime = lifetime })
 	t.Cleanup(func() { _ = owner.Close(context.Background()) }) // its parked call's stream
-	other := legacyUpGateway(t, clock, l, withRelay(t, clock, ring, relay))
+	other, ev := legacyUpGatewayEvents(t, clock, l, withRelay(t, clock, ring, relay))
 	state := park(t, owner, "tid:oid")
 	parkedAt := clock.Now()
 	gone() // the replica holding the call takes no more answers
@@ -185,6 +193,9 @@ func TestAnAnswerTheReplicaHoldingItsCallNeverTakesIsTakenBack(t *testing.T) {
 	if n := len(l.SentFrom(sent)); n != 0 {
 		t.Errorf("the upstream got %d requests, want none", n)
 	}
+	if told := ev.takeStateRefused(); !slices.Equal(told, []string{"tool expired"}) {
+		t.Errorf("StateRefused was told %q, want [tool expired]: the answer reached no upstream (#1184)", told)
+	}
 }
 
 // Close ends the relay's pick-up while the gateway's lifetime goes on, as a test or a caller closing
@@ -203,11 +214,12 @@ func TestCloseEndsTheRelaysPickUpBeforeTheLifetimeEnds(t *testing.T) {
 
 // When the replica holding the call took the answer but no outcome comes, as when it died after it
 // took it (P5-10), the waiting replica waits until the relay rows expire, a park time after the
-// round, then tells the client to call again.
+// round, then tells the client to call again. The answer reached its upstream, so the waiting
+// replica keeps its routing and tells StateRefused nothing (#1184).
 func TestAnAnswerTakenWhoseOutcomeNeverComesEndsAParkTimeAfterItsRound(t *testing.T) {
 	clock := fakeclock.New(time.Now())
 	l := &fakelegacy.Upstream{Ask: "elicitation/create", Stall: true} // the call never ends after its answer
-	owner, other := replicas(t, clock, l, memory.New())
+	owner, other, ev := replicasEvents(t, clock, l, memory.New())
 	state := park(t, owner, "tid:oid")
 	parkedAt := clock.Now()
 	out := make(chan map[string]any, 1)
@@ -222,6 +234,9 @@ func TestAnAnswerTakenWhoseOutcomeNeverComesEndsAParkTimeAfterItsRound(t *testin
 	}
 	if answers := len(l.Answered()); answers != 1 {
 		t.Errorf("the upstream got %d answers, want the one the replica holding the call took", answers)
+	}
+	if routed, refused := ev.recorded(&ev.routed), ev.takeStateRefused(); !slices.Equal(routed, []string{"l/x"}) || len(refused) != 0 {
+		t.Errorf("the waiting replica told Routed %q and StateRefused %q, want [l/x] and nothing", routed, refused)
 	}
 }
 
@@ -252,15 +267,19 @@ func TestALateAnswerAtAnotherReplicaGetsItsResultPastTheRoundsExpiry(t *testing.
 
 // An answer relayed for a call no longer parked at its replica (ended past its park time, or at
 // shutdown) gets the expired refusal from that replica at once: its client does not wait for the
-// round to expire.
+// round to expire. The waiting replica tells StateRefused, as for a refusal of its own: the call
+// reached no upstream, though it was routed before the answer was relayed (#1184).
 func TestAnAnswerForACallNoLongerParkedIsRefusedAtOnce(t *testing.T) {
 	clock := fakeclock.New(time.Now())
 	l := &fakelegacy.Upstream{Ask: "elicitation/create"}
-	owner, other := replicas(t, clock, l, memory.New())
+	owner, other, ev := replicasEvents(t, clock, l, memory.New())
 	state := park(t, owner, "tid:oid")
 	owner.closeParks() // as at shutdown: the call ends, and its replica still takes answers
 	if reason := refusedState(served(other, "tid:oid", "tools/call", resumeParams(state, "1"), elicits(`{}`))); reason != StateExpired {
 		t.Errorf("an answer for an ended call: reason %q, want %s", reason, StateExpired)
+	}
+	if routed, refused := ev.recorded(&ev.routed), ev.takeStateRefused(); !slices.Equal(routed, []string{"l/x"}) || !slices.Equal(refused, []string{"tool expired"}) {
+		t.Errorf("the waiting replica told Routed %q and StateRefused %q, want [l/x] and [tool expired]", routed, refused)
 	}
 }
 
@@ -320,7 +339,7 @@ func TestARelayedAnswerOfAnotherGatewayResourceIsNotTaken(t *testing.T) {
 		if err := put.putRelayed(t.Context(), c, relayAnswer{Result: json.RawMessage(`{"action":"accept","content":{"n":1}}`)}); err != nil {
 			t.Fatal(err)
 		}
-		out, ok := put.awaitOutcome(t.Context(), c)
+		out, ok, _ := put.awaitOutcome(t.Context(), c)
 		if want := unavailable(nil, Tools, "l"); !ok || string(out) != string(want) {
 			t.Errorf("the row of resource %q answered %s (%v), want the call unavailable: %s", put.c.Resource, out, ok, want)
 		}

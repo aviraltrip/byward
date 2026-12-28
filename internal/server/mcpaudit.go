@@ -32,6 +32,9 @@ type handled struct {
 	// refused marks (ADR-0036 §15: audited as refused).
 	rule    string
 	refused bool
+	// stateReason is why a call's requestState of byward's resumed nothing (a gateway.State* reason),
+	// which the record gives as request_state_<stateReason> (#1184); empty for any other request.
+	stateReason string
 }
 
 type handledKey struct{}
@@ -48,6 +51,13 @@ func withHandled(ctx context.Context, set func(*handled)) {
 // recordMinted stores jti in the request's handled record.
 func recordMinted(ctx context.Context, jti string) {
 	withHandled(ctx, func(h *handled) { h.jti = jti })
+}
+
+// stateRefused marks h's request as a call of kind k whose requestState of byward's resumed nothing,
+// for reason: it reached no upstream, so the routing a relayed answer recorded before the replica
+// holding its call refused it is dropped (#1184).
+func (h *handled) stateRefused(k *gateway.Kind, reason string) {
+	h.kind, h.upstream, h.routed, h.rule, h.stateReason = k, "", "", "", reason
 }
 
 // fill sets e's fields from what was learnt of the request.
@@ -71,6 +81,8 @@ func (h *handled) fill(e *audit.Event) {
 	}
 	e.PermissionRule = h.rule
 	switch {
+	case h.stateReason != "":
+		e.Outcome, e.Reason = audit.Failure, "request_state_"+h.stateReason
 	case h.refused:
 		e.Outcome, e.Reason = audit.Failure, "refused_"+h.kind.Noun
 	case h.unknown:

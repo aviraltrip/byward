@@ -155,10 +155,10 @@ func parseEntraClientID(val Value) (string, error) {
 	return "", refusedForm(val, whole, raw, want, "it has upper-case letters; write it in lower case, since the ID token's audience is compared with it exactly")
 }
 
-// protocolClaims are ID token claims about the sign-in itself, never a user's roles or groups: the
-// registered claims of RFC 7519 §4.1 and the ID token claims of OpenID Connect Core 1.0 (§2, §3),
-// plus sid, the session ID an IdP adds for logout. amr is an array of strings, so it would
-// otherwise be read as roles without an error.
+// protocolClaims are ID token claims about the sign-in itself, never a claim about the user (the
+// subject, roles or groups; the subject claim may be sub): the registered claims of RFC 7519 §4.1
+// and the ID token claims of OpenID Connect Core 1.0 (§2, §3), plus sid, the session ID an IdP adds
+// for logout. amr is an array of strings, so it would otherwise be read as roles without an error.
 var protocolClaims = []string{"iss", "sub", "aud", "azp", "exp", "iat", "nbf", "jti", "nonce", "auth_time", "acr", "amr", "sid", "at_hash", "c_hash"}
 
 // oidcIdP reads the generic OIDC adapter's settings (ADR-0011 §2).
@@ -175,13 +175,13 @@ func (c *Config) oidcIdP(v *Values) []error {
 	c.OIDCScopes, scopeErrs = parseChecked(v.value("oidc-scopes"), oidcScopeEntries)
 	errs = append(errs, scopeErrs...)
 	var err error
-	if c.OIDCSubjectClaim, err = parseClaimName(v.value("oidc-subject-claim"), "sub"); err != nil {
+	if c.OIDCSubjectClaim, err = parseUserClaimName(v.value("oidc-subject-claim"), "sub", subjectClaim); err != nil {
 		errs = append(errs, err)
 	}
-	if c.OIDCRolesClaim, err = parseGateClaimName(v.value("oidc-roles-claim"), "https://example.com/roles"); err != nil {
+	if c.OIDCRolesClaim, err = parseUserClaimName(v.value("oidc-roles-claim"), "https://example.com/roles", gateClaim); err != nil {
 		errs = append(errs, err)
 	}
-	if c.OIDCGroupsClaim, err = parseGateClaimName(v.value("oidc-groups-claim"), "https://example.com/groups"); err != nil {
+	if c.OIDCGroupsClaim, err = parseUserClaimName(v.value("oidc-groups-claim"), "https://example.com/groups", gateClaim); err != nil {
 		errs = append(errs, err)
 	}
 	if c.OIDCName, err = parseWording(v.value("oidc-name"), 80); err != nil {
@@ -246,14 +246,26 @@ func parseClaimName(val Value, example string) (string, error) {
 	return raw, nil
 }
 
-// parseGateClaimName reads the claim the gate reads roles or groups from: a claim name, and never one
-// of the sign-in itself (protocolClaims), which is shown, since it is one of that fixed list.
-func parseGateClaimName(val Value, example string) (string, error) {
+// A userClaim is what a claim setting reads about the user: the one protocol claim it may name, and
+// why the others are refused.
+type userClaim struct{ allowed, why string }
+
+var (
+	// aud holds our client ID, so a gate on it would admit every user of the IdP.
+	gateClaim = userClaim{why: "not roles or groups; name the claim the IdP sends them in"}
+	// nonce, jti or at_hash would give a user a new identity at each sign-in; exp, iat, nbf,
+	// auth_time or amr is not a string, so nobody would sign in; iss, aud or azp would make every
+	// user of the IdP one user, sharing grants, consent and stdio processes (#1106).
+	subjectClaim = userClaim{allowed: "sub", why: "not the user's own; name the claim the IdP identifies each user by, such as sub or oid"}
+)
+
+// parseUserClaimName reads a claim about the user (the subject, roles or groups): a claim name, and
+// never one of the sign-in itself (protocolClaims) but the one the setting allows, which is shown,
+// since it is one of that fixed list.
+func parseUserClaimName(val Value, example string, claim userClaim) (string, error) {
 	name, err := parseClaimName(val, example)
-	if err == nil && slices.Contains(protocolClaims, name) {
-		// aud holds our client ID, so a gate on it would admit every user of the IdP.
-		return "", refusedMeaning(val, whole, name, "a claim name such as "+example,
-			"it is a claim of the sign-in itself, not roles or groups; name the claim the IdP sends them in")
+	if err == nil && name != claim.allowed && slices.Contains(protocolClaims, name) {
+		return "", refusedMeaning(val, whole, name, "a claim name such as "+example, "it is a claim of the sign-in itself, "+claim.why)
 	}
 	return name, err
 }

@@ -82,3 +82,14 @@ Recorded after the fact. Neither change is in v0.2.0-rc.1: both are on `main`, #
    key, and the IdP's client must accept that algorithm. RS256 is for an IdP that refuses PS256
    without advertising it (Okta, `Preset.RefusedAssertionAlgs`) (`internal/idp/clientauth.go`;
    [OIDC how-to](../how-to/oidc.md)).
+
+## Amendment 2026-12-27 (#1106): the subject claim refuses the sign-in's own claims
+
+`BYWARD_OIDC_SUBJECT_CLAIM` refuses the claims of the sign-in itself that the roles and groups
+claims refuse (amendment 2026-11-14, item 1), with one list (`protocolClaims`,
+`internal/config/config_idp.go`), except `sub`, its default. A claim the IdP sets per sign-in
+rather than per user would be the user key: `nonce`, `jti` or `at_hash` gives a user a new
+identity at each sign-in; `exp`, `iat`, `nbf`, `auth_time` or `amr` is not a string, so nobody
+signs in; and `iss`, `aud` or `azp` makes every user of the IdP one user, sharing grants, consent
+and stdio processes (an `aud` sent as a list lets nobody sign in). A deployment that named one
+stops starting, so this is a breaking change.

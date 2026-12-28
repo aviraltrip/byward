@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -1476,5 +1477,34 @@ func TestAnUnderscoreSpellingOfAHeaderTheProxyReliesOnNeverReachesTheUpstream(t 
 		if vs := got.Header.Values(h); !slices.Equal(vs, []string{v}) {
 			t.Errorf("%s = %q at the upstream, want %q", h, vs, v)
 		}
+	}
+}
+
+// The relay bounds the dial and the TLS handshake at 10 s each, as
+// docs/reference/outbound-connections.md says.
+func TestTheRelayBoundsTheDialAndTheTLSHandshakeAt10s(t *testing.T) {
+	if dialer.Timeout != 10*time.Second {
+		t.Errorf("the relay's dial is bounded at %s, want 10s", dialer.Timeout)
+	}
+	// A relay's dial gets the 10 s: a copy of dialer that records each dial's deadline and refuses
+	// the dial stands in while a request is relayed. No test in this package runs in parallel.
+	saved, marked, left := dialer, false, time.Duration(0)
+	t.Cleanup(func() { dialer = saved })
+	d := *saved
+	d.ControlContext = func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		dl, _ := ctx.Deadline()
+		marked, left = true, time.Until(dl)
+		return net.ErrClosed
+	}
+	dialer = &d
+	New(quiet(), &url.URL{Scheme: "http", Host: "127.0.0.1:9", Path: "/mcp"}).
+		ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if !marked {
+		t.Error("the relay does not dial with dialer, so the 10 s dial bound is not its")
+	} else if left <= 9*time.Second || left > 10*time.Second {
+		t.Errorf("the relay's dial has %s left, want the 10 s bound", left)
+	}
+	if got := transport(options{}).TLSHandshakeTimeout; got != 10*time.Second {
+		t.Errorf("the relay's TLS handshake is bounded at %s, want 10s", got)
 	}
 }

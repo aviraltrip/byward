@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -63,6 +64,9 @@ type containerClient struct {
 	refreshes bool
 	// gaps are rows byward fails today, each skipped with its issue until fixed.
 	gaps map[string]string
+	// assertionAud is the aud form of the private_key_jwt row's assertions: "token_endpoint", which
+	// the row's credentials file asks for, or "issuer", the client's own choice.
+	assertionAud string
 	// defaultAud runs private_key_jwt once more with the client's own default assertion aud, not
 	// byward's token endpoint (#997).
 	defaultAud bool
@@ -84,30 +88,26 @@ var containerClients = map[string]containerClient{
 		// and byward accepts too (#997).
 		// It sends HTTP Basic unencoded, not as RFC 6749 §2.3.1 asks; byward compares the secret as
 		// sent too (#1001), and every row's secret has + and %.
-		defaultAud: true},
-	// mcp 2.3.0 (requirements.txt, hashes, wheels only). It sends the method its client record
-	// names (OAuthContext.prepare_token_auth).
+		assertionAud: "token_endpoint", defaultAud: true},
+	// mcp 2.4.1 (requirements.txt, hashes, wheels only), through mcp.client.oauth, which replaces
+	// the deprecated OAuthClientProvider (mcp 2.4.0, python-sdk#4136). A pre-registered
+	// RegisteredClient with a secret sends the method it names, and without one sends none
+	// (src/mcp/client/oauth/_token_endpoint.py L117-128). With an assertion_provider it sends
+	// private_key_jwt on the code exchange and on each refresh, the SDK calling the provider with the
+	// authorization server's issuer as the audience (L112-115): the aud is the issuer alone, the only
+	// value RFC 10070 §4 allows (#997, #1062). Before 2.4.0 the SDK signed an assertion only for
+	// client_credentials (python-sdk#4145).
 	"PythonSDK": {dir: "python", image: pythonImage,
 		install: []string{"pip", "install", "--quiet", "--no-cache-dir", "--disable-pip-version-check", "--require-hashes", "--no-deps",
 			"--only-binary", ":all:", "--target", "/w/site", "-r", "requirements.txt"},
 		run: func(u, id, credentials string, port int, text string) []string {
 			return append([]string{"python", "client.py", u, id, strconv.Itoa(port), text}, nonEmpty(credentials)...)
 		},
-		env:   []string{"PYTHONPATH=/w/site"},
-		sends: map[string]string{"none": "none", "client_secret_basic": "client_secret_basic", "client_secret_post": "client_secret_post"},
-		// mcp 2.3.0 has no private_key_jwt for authorization_code (#1063):
-		// - PrivateKeyJWTOAuthProvider only builds a client_credentials request
-		//   (src/mcp/client/auth/extensions/client_credentials.py L378-380, L396-401), which byward
-		//   refuses (ADR-0022).
-		// - OAuthClientProvider, the authorization_code flow, "holds no key to sign a
-		//   private_key_jwt assertion" and refuses a registration that assigns it
-		//   (src/mcp/client/auth/oauth2.py L64-L107).
-		// The assertion's aud would be the metadata's issuer as published: OAuthMetadata keeps an
-		// empty path (url_preserve_empty_path, src/mcp/shared/auth.py L206), so no "/" is added.
-		skips: map[string]string{"private_key_jwt": "Python SDK mcp 2.3.0 signs a private_key_jwt assertion only for the client_credentials grant " +
-			"(PrivateKeyJWTOAuthProvider), which byward refuses; its authorization_code flow (OAuthClientProvider) signs none " +
-			"(modelcontextprotocol/python-sdk#4145)"},
-		refreshes: true},
+		env: []string{"PYTHONPATH=/w/site"},
+		sends: map[string]string{"none": "none", "client_secret_basic": "client_secret_basic", "client_secret_post": "client_secret_post",
+			"private_key_jwt": "private_key_jwt"},
+		refreshes:    true,
+		assertionAud: "issuer"},
 	// @modelcontextprotocol/inspector 2.12.0 (package-lock.json), its CLI's own OAuth sign-in. Its
 	// OAuth runs on the v2 SDK (@modelcontextprotocol/client 2.3.1), a second client code path.
 	"InspectorCLI": {dir: "inspector", image: nodeImageRef, install: npmCI,
@@ -190,13 +190,17 @@ func TestIntegrationRealClientsSignInAndCallATool(t *testing.T) {
 func containerClientSignsIn(t *testing.T, c containerClient, image, work string, client staticClient, sends string, defaultAud bool) {
 	t.Helper()
 	env := newRealClientEnvAs(t, client)
+	aud := c.assertionAud
+	if defaultAud {
+		aud = "issuer"
+	}
 	credentials := ""
 	if client.Method != "none" {
 		credentials = "/w/credentials.json"
 		file := map[string]any{"method": client.Method, "secret": client.Secret}
 		if client.Key != nil {
 			file = map[string]any{"jwk": client.jwk(true)}
-			if !defaultAud {
+			if aud == "token_endpoint" {
 				file["audience"] = env.public + "/token"
 			}
 		}
@@ -221,6 +225,11 @@ func containerClientSignsIn(t *testing.T, c containerClient, image, work string,
 		want = want[:1]
 	}
 	env.requireTokenRequests(t, want...)
+	var auds []string
+	if client.Key != nil {
+		auds = slices.Repeat([]string{aud}, len(want)) // the code exchange's and the refresh's
+	}
+	env.requireAssertionAuds(t, auds...)
 }
 
 func requireRealClients(t *testing.T) {

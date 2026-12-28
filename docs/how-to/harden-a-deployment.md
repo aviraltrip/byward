@@ -27,9 +27,11 @@ supply ([Serve TLS at the proxy](tls.md), [ADR-0019](../adr/0019-packaging.md) Â
       container. The default `127.0.0.1:8080` is reachable only from the same host or pod.
 - [ ] Set `BYWARD_TRUSTED_PROXIES` to the ingress's addresses or CIDRs, e.g. `10.0.0.0/8`.
       Without it, every request seems to come from the ingress. All users then share one rate-limit
-      budget, and logs and audit records show the ingress address. List only proxies you control: a
-      trusted CIDR that includes client networks lets those clients choose their own address. How
-      the address is read from `X-Forwarded-For`: [rate limits](../reference/rate-limits.md#client-address).
+      budget, and logs and audit records show the ingress address. List only proxies you control, and
+      a CDN's ranges if one is in front of them: a trusted CIDR that includes client networks lets
+      those clients choose their own address. A CDN's ranges are shared, so anyone who can send
+      requests from them can choose theirs too. How the address is read from `X-Forwarded-For`:
+      [rate limits](../reference/rate-limits.md#client-address).
 - [ ] For an IdP or upstream with a private CA, add only that CA with `SSL_CERT_FILE`. Don't
       mount over the image's `/etc/ssl/certs`, or set `SSL_CERT_DIR` without it beside
       `SSL_CERT_FILE`: either drops the public roots, and doctor's "trust store" line warns of the
@@ -475,12 +477,30 @@ configured, the upstream credential and an On-Behalf-Of token for a downstream A
 
 ## Strip the upstream's header-driven settings
 
-byward removes a fixed set of request headers before relaying (`Authorization`, `DPoP`,
-`Forwarded`, `Origin`, `X-Forwarded-*`, `Sec-Fetch-*`, and the headers it sets itself), and its own
-sign-in and consent cookies from the `Cookie` header, and forwards every other header the MCP client
-sends. Some MCP servers read a target URL or a credential from a
-request header. Behind byward, a signed-in client could then point the upstream elsewhere or swap
-its credentials.
+byward removes a fixed set of request headers before relaying (`Authorization`, `DPoP`, `Forwarded`,
+`Origin`, `X-Forwarded-*`, `Sec-Fetch-*`, the client-address and override headers of the next
+paragraph, and the headers it sets itself), and its own sign-in and consent cookies from the
+`Cookie` header, and forwards every other header the MCP client sends. Some MCP servers read a
+target URL or a credential from a request header. Behind byward, a signed-in client could then point
+the upstream elsewhere or swap its credentials.
+
+Since v0.10 byward also removes the headers that claim a client address, another URL or host, or
+another method: `X-Real-IP`, `True-Client-IP`, `X-Client-IP`, `Client-IP`, `CF-Connecting-IP`,
+`CF-Connecting-IPv6`, `Fastly-Client-IP`, `X-Cluster-Client-IP`, `X-Forwarded`, `Forwarded-For`,
+`X-Appengine-User-IP`, `CF-Pseudo-IPv4`, `Fly-Client-IP`, `DO-Connecting-IP`, `X-Original-URL`,
+`X-Rewrite-URL`, `X-Original-Host`, `X-Host`, `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override`. A
+client can forge each of them, and byward can't tell a forged value from one your ingress set.
+
+**The upstream therefore sees no client address in these headers.** If your ingress sets `X-Real-IP`
+or `CF-Connecting-IP`, its value no longer reaches the upstream, as `X-Forwarded-For` never did. An
+upstream that logs or rate-limits by address sees byward's address for every user. For the client's
+address use byward's own logs (`remote_ip` in the [audit
+stream](../reference/observability.md#audit-stream) and the request log). byward reads it only from
+`X-Forwarded-For`, and only with `BYWARD_TRUSTED_PROXIES` set: see [client
+address](../reference/rate-limits.md#client-address), also for a CDN before the ingress. To tell
+users apart at the upstream, use the [identity assertion](../reference/identity-assertion.md). The
+list is fixed: a header not named here, such as `X-Azure-ClientIP`, still passes. List it in
+`BYWARD_UPSTREAM_STRIP_HEADERS` if your upstream believes it.
 
 - [ ] Read your upstream's documentation for settings it takes from request headers, and list
       those headers in `BYWARD_UPSTREAM_STRIP_HEADERS`, comma-separated. Names match in any case,

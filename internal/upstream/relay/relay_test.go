@@ -762,6 +762,104 @@ func TestAnOperatorListedHeaderNeverReachesTheUpstreamInAnySpellingAndEveryOther
 	}
 }
 
+// forwardingHeaders are the client-address, URL and method headers, beside Forwarded and
+// X-Forwarded-*, that never pass (#1176): literals, so a name dropped from the relay's list fails here.
+var forwardingHeaders = []string{"X-Real-IP", "True-Client-IP", "X-Client-IP", "Client-IP", "CF-Connecting-IP", "CF-Connecting-IPv6",
+	"Fastly-Client-IP", "X-Cluster-Client-IP", "X-Forwarded", "Forwarded-For", "X-Appengine-User-IP", "CF-Pseudo-IPv4", "Fly-Client-IP", "DO-Connecting-IP", "X-Original-URL", "X-Rewrite-URL", "X-Original-Host", "X-Host",
+	"X-HTTP-Method-Override", "X-HTTP-Method", "X-Method-Override"}
+
+// None of forwardingHeaders reaches the upstream (invariant 16, #1176), over HTTP/1.1 or HTTP/2, on
+// any method, in any case, with "_" for "-", or repeated. Where the proxy sets such a header itself,
+// the upstream gets the proxy's value alone. Headers with similar names pass.
+func TestNoClientAddressOrOverrideHeaderReachesTheUpstream(t *testing.T) {
+	setAll := WithInject(func(_ context.Context, h http.Header) {
+		for _, n := range forwardingHeaders {
+			h.Set(n, "ours")
+		}
+	})
+	similar := []string{"X-Real-Id", "X-Client-Id", "X-Original-Id", "X-Host-Id", "X-Http-Methods", "Cf-Ray"}
+	for _, tc := range []struct {
+		name  string
+		major int // the HTTP major version the client speaks
+		opts  []Option
+		want  []string // what the upstream gets of each header
+	}{
+		{"HTTP/1.1", 1, nil, nil},
+		{"HTTP/1.1, set by the proxy", 1, []Option{WithStripped(forwardingHeaders...), setAll}, []string{"ours"}},
+		{"HTTP/2", 2, nil, nil},
+		{"HTTP/2, set by the proxy", 2, []Option{WithStripped(forwardingHeaders...), setAll}, []string{"ours"}},
+	} {
+		up := fakeupstream.New()
+		t.Cleanup(up.Close)
+		srv := httptest.NewUnstartedServer(relayTo(t, up, "/mcp", tc.opts...))
+		if tc.major == 2 { // as TestARelayThatCannotKeepTheRequestBodyFlowingLogsAnError starts its own
+			srv.EnableHTTP2 = true
+			srv.StartTLS()
+		} else {
+			srv.Start()
+		}
+		t.Cleanup(srv.Close)
+		for _, form := range []struct {
+			name      string
+			http1Only bool // HTTP/2 lower-cases every name
+			send      func(h http.Header, name string)
+		}{
+			{"as documented", false, func(h http.Header, n string) { h[n] = []string{"forged"} }},
+			{"lower case", true, func(h http.Header, n string) { h[strings.ToLower(n)] = []string{"forged"} }},
+			{"upper case", true, func(h http.Header, n string) { h[strings.ToUpper(n)] = []string{"forged"} }},
+			{"underscores", false, func(h http.Header, n string) { h[strings.ReplaceAll(n, "-", "_")] = []string{"forged"} }},
+			{"repeated", false, func(h http.Header, n string) { h[n] = []string{"forged", "forged again"} }},
+			{"repeated in two spellings", false, func(h http.Header, n string) {
+				h[n], h[strings.ReplaceAll(strings.ToLower(n), "-", "_")] = []string{"forged"}, []string{"forged again"}
+			}},
+		} {
+			if form.http1Only && tc.major != 1 {
+				continue
+			}
+			for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+				t.Run(tc.name+"/"+form.name+"/"+method, func(t *testing.T) {
+					req, err := http.NewRequest(method, srv.URL+"/mcp", strings.NewReader("{}"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, n := range forwardingHeaders {
+						form.send(req.Header, n)
+					}
+					for _, n := range similar {
+						req.Header.Set(n, "kept")
+					}
+					before := len(up.Requests())
+					res, err := srv.Client().Do(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = res.Body.Close()
+					if n := len(up.Requests()) - before; res.StatusCode != http.StatusOK || res.ProtoMajor != tc.major || n != 1 {
+						t.Fatalf("status %d over HTTP/%d, %d requests upstream; want 200 over HTTP/%d and one", res.StatusCode, res.ProtoMajor, n, tc.major)
+					}
+					got, _ := up.Last()
+					for _, n := range forwardingHeaders {
+						var arrived []string
+						for k, v := range got.Header {
+							if strings.EqualFold(strings.ReplaceAll(k, "_", "-"), n) {
+								arrived = append(arrived, v...)
+							}
+						}
+						if !slices.Equal(arrived, tc.want) {
+							t.Errorf("the upstream got %s %q, want %q", n, arrived, tc.want)
+						}
+					}
+					for _, n := range similar {
+						if got.Header.Get(n) != "kept" {
+							t.Errorf("%s did not reach the upstream", n)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 // Strips answers as the relay strips: the built-in names and families, every hop-by-hop header
 // (not Te, whose "trailers" ReverseProxy keeps), and the names given, in any spelling.
 func TestStripsReportsWhatTheRelayRemoves(t *testing.T) {
@@ -776,6 +874,7 @@ func TestStripsReportsWhatTheRelayRemoves(t *testing.T) {
 		{"Te", nil, false}, {"X-Argocd-Base-Url", []string{"X-Api-Key"}, false}, {"x_forwarded_host", nil, true}, {"Sec-Fetch-Site", nil, true},
 		{"origin", nil, true}, {"Forwarded", nil, true},
 		{"X_Api_Key", []string{"X-Api-Key"}, true}, {"X-Api-Key", []string{"x_api_key"}, true}, {"X-Api-Key", nil, false}, {"Mcp-Session-Id", nil, false},
+		{"x_real_ip", nil, true}, {"X-HTTP-Method-Override", nil, true}, {"X-Real-Id", nil, false},
 	} {
 		if got := Strips(tc.name, tc.extra...); got != tc.want {
 			t.Errorf("Strips(%q, %q) = %v, want %v", tc.name, tc.extra, got, tc.want)

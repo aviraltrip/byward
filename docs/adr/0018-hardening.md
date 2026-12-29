@@ -1,6 +1,6 @@
 # ADR-0018: Hardening — Origin and Host checks, bounded HTTP, Rewrite-only proxying
 
-- Status: Accepted; amended 2026-11-06 (#102, #103, #105), 2026-11-07 (#167), 2026-11-14 (§13), 2026-11-27 (§9, #672), 2026-11-28 (§9, #710), 2026-12-18 (§6, #1111), 2026-12-27 (§6, #1175; §4, #1171), 2026-12-28 (§4, #1200; §6, #1176); amended by ADR-0032 (§1–2)
+- Status: Accepted; amended 2026-11-06 (#102, #103, #105), 2026-11-07 (#167), 2026-11-14 (§13), 2026-11-27 (§9, #672), 2026-11-28 (§9, #710), 2026-12-18 (§6, #1111), 2026-12-27 (§6, #1175; §4, #1171), 2026-12-28 (§4, #1200; §6, #1176; §9, #1242); amended by ADR-0032 (§1–2)
 - Date: 2026-11-06
 - Issue: #18 (F17)
 
@@ -295,3 +295,28 @@ Clients (runtime, 2026-11-06): Node `fetch` and MCP Inspector CLI 2.14.0 (TypeSc
 - _Rejected:_ passing them when the peer is in `BYWARD_TRUSTED_PROXIES`: that setting vouches for the peer's
   `X-Forwarded-For` alone, and an ingress that does not set one of these passes the client's own copy on.
   Only documenting them for `BYWARD_UPSTREAM_STRIP_HEADERS`: unsafe until the operator reads it.
+
+## Amendment 2026-12-28 (a refresh at the IdP, #1242)
+
+- **§9 failure handling:** a refresh that has asked the IdP is a second exception to a shutdown ending
+  every request (the first is the callback, amended 2026-11-27). An IdP can issue single-use refresh
+  tokens, and may spend one as the call arrives. A refresh that ended with its request then lost the
+  new token, and the next refresh ended the grant.
+  - The IdP call and the access gate, and then keeping the IdP's tokens or revoking the grant, run on
+    their own context, bounded by `broker.RefreshTimeout` (20 s): 15 s, and 5 s
+    (`broker.DetachedTimeout`) for the write. That is below Run's 23 s. The rotation, for a client still
+    there, stays on the request's context; if the request ends during it, the IdP's tokens are kept.
+  - Run waits for every public handler to return before it closes the store. `http.Server.Shutdown`
+    alone does not: over HTTP/2 it stops counting a stream its client reset, though its handler may
+    still run. The store then closed under a request whose client had left: a refresh lost the IdP's
+    new token, a `/revoke` lost its revocation, and a sign-in callback logged a false ERROR (no
+    sign-in was lost: its code reaches no browser that left). A handler that hangs holds the stop until
+    Run's deadline.
+  - A request that has ended before the call never asks the IdP, and one waiting for its grant's lock
+    still ends with its request (#1176).
+  - Whether the request ended, by its client going away or by a shutdown, is decided once, after the
+    IdP's answer and the gate and before the write. If it did, byward keeps the IdP's new tokens and
+    does not rotate its own refresh token, since the client gets no new one. The client's token so
+    stays valid past the reuse grace, unless an earlier refresh had already rotated it. A client that
+    leaves after the rotation has the ordinary lost answer, which the grace covers (ADR-0006 §4).
+  - A user the gate refuses, or another user, still loses the grant, whether or not the client is there.

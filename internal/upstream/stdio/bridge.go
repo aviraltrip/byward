@@ -465,6 +465,13 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 		}
 		return true
 	}
+	// unanswered says why a request whose stream can take no answer failed, when its process has exited:
+	// its sender may still read it, as the gateway does of a parked call (#1261).
+	unanswered := func() {
+		if !initialize && s.isEnded() {
+			answer.MarkProxyAnswer(r.Context(), exitFailure(s.p.endedByChoice()))
+		}
+	}
 	first := awaitFirstAnswer(s.p.clock, s.timeout, method)
 	defer first.arrived()
 	for {
@@ -473,6 +480,7 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 			first.arrived()
 			if !send(m) {
 				s.dropPost(st)
+				unanswered()
 				return
 			}
 		case m := <-st.final:
@@ -510,7 +518,7 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 			// for no waiting request. The process keeps serving the session.
 			s.dropPost(st)
 			s.log.ErrorContext(r.Context(), "upstream did not answer in time", "reason", "no answer within "+s.timeout.String())
-			answer.MarkProxyAnswer(r.Context())
+			answer.MarkProxyAnswer(r.Context(), answer.FailedTimeout)
 			if initialize { // nothing was sent yet: a plain JSON answer, without a session ID, and no session
 				reason = "upstream_timeout"
 				w.Header().Set("Content-Type", "application/json")
@@ -528,7 +536,7 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 				return
 			}
 			begin()
-			answer.MarkProxyAnswer(r.Context())
+			answer.MarkProxyAnswer(r.Context(), exitFailure(s.p.endedByChoice()))
 			_ = out.Write(answer.Error(id, mcpmessage.CodeInternalError, "upstream process exited"))
 			return
 		case <-r.Context().Done():
@@ -537,6 +545,7 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 			// started still records why it ended (shutdown.AnswerIfEnded); one whose stream has, keeps
 			// the status it sent and is recorded as cut off (#533).
 			s.dropPost(st)
+			unanswered()
 			if out != nil {
 				logging.StreamEnded(r.Context())
 				reason = requestEnded

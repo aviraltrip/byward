@@ -33,6 +33,10 @@ type response struct {
 	// waits for its client's answer, and has neither a result nor an error yet.
 	asked *exchange
 	ask   []byte
+	// failed is why byward answered the request in the upstream's place (an answer.Failed* reason),
+	// with an answer or, beside an error, with a status the gateway answers unavailable; empty for the
+	// upstream's own answer.
+	failed string
 }
 
 // withID is r as the answer to the client's request id.
@@ -70,14 +74,17 @@ func (c conn) send(req request, method string, params map[string]json.RawMessage
 	if err != nil {
 		return response{}, err
 	}
-	w, err := c.captured(sub, limit)
+	ctx, failure := answer.WatchFailure(sub.Context()) // this request's own, never its probe's
+	w, err := c.captured(sub.WithContext(ctx), limit)
 	if err != nil {
-		return response{}, err
+		return response{failed: failure()}, err
 	}
 	if w.status != http.StatusOK {
-		return response{}, fmt.Errorf("it answered HTTP %d", w.status)
+		return response{failed: failure()}, fmt.Errorf("it answered HTTP %d", w.status)
 	}
-	return readAnswer(w.header.Get("Content-Type"), &w.body, subID, nil)
+	res, err := readAnswer(w.header.Get("Content-Type"), &w.body, subID, nil)
+	res.failed = failure()
+	return res, err
 }
 
 // request is method with params as a Version sub-request for req's caller. name, for a routed call,
@@ -140,9 +147,12 @@ func (c conn) serve(w http.ResponseWriter, sub *http.Request) (err error) {
 // subContext is the context of a sub-request: the client request's, for its identity, deadline and
 // cancellation, without the server's own value, so the relay does not take the capture for the
 // server's writer (#917 G1), and with a cut-off record of its own, so sub-requests ending together
-// never write the client request's (ADR-0036 §17, P5-3).
+// never write the client request's (ADR-0036 §17, P5-3), and without the client request's watch for a
+// failure (answer.WatchFailure): one upstream's failure is not the request's, but for the call's own
+// send, which watches for itself (send, upstreamState.call; #1261).
 func subContext(ctx context.Context) context.Context {
-	return logging.Detached(context.WithValue(ctx, http.ServerContextKey, nil))
+	ctx, _ = answer.WatchFailure(context.WithValue(ctx, http.ServerContextKey, nil))
+	return logging.Detached(ctx)
 }
 
 // readAnswer reads the JSON-RPC response to id from r: one JSON message, or an event stream

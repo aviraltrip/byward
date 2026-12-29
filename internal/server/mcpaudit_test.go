@@ -22,6 +22,7 @@ import (
 	"github.com/byward-dev/byward/internal/testutil/fakeupstream"
 	"github.com/byward-dev/byward/internal/testutil/logsink"
 	"github.com/byward-dev/byward/internal/token"
+	"github.com/byward-dev/byward/internal/upstream/answer"
 )
 
 // auditRecords are log's audit records of event, in order; log is a JSON log.
@@ -97,8 +98,8 @@ const toolCall = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name"
 
 // Every MCP request Guard admits is audited once, when it ends, whatever the HTTP upstream answered
 // or the proxy did: who sent it, what its headers claim, the jti of the assertion the upstream got,
-// and the status the client got (#773). An upstream's refusal of the proxy reaches the client as a
-// 200 (ADR-0025), so it is a success here.
+// and the status the client got (#773). An upstream's refusal of the proxy, or its timeout, reaches the
+// client mostly as a 200 (ADR-0025, ADR-0018 §7), and is a failure with its reason all the same (#1261).
 func TestEveryAdmittedRequestToAnHTTPUpstreamIsAuditedOnceWithItsUserAndAssertion(t *testing.T) {
 	header := http.Header{"Mcp-Method": {"tools/call"}, "Mcp-Name": {mcpheader.Encode("météo")}}
 	for _, tc := range []struct {
@@ -109,6 +110,7 @@ func TestEveryAdmittedRequestToAnHTTPUpstreamIsAuditedOnceWithItsUserAndAssertio
 		body     string           // toolCall when empty
 		status   int
 		outcome  string
+		reason   any     // nil for none
 		minMS    float64 // the least duration_ms
 		reached  bool    // the upstream got the request, so a jti is recorded
 	}{
@@ -118,14 +120,24 @@ func TestEveryAdmittedRequestToAnHTTPUpstreamIsAuditedOnceWithItsUserAndAssertio
 		{name: "the upstream does not find it", upstream: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) },
 			status: http.StatusNotFound, outcome: audit.Failure, reached: true},
 		{name: "the upstream refuses the proxy", upstream: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
-			status: http.StatusOK, outcome: audit.Success, reached: true},
+			status: http.StatusOK, outcome: audit.Failure, reason: "upstream_refused", reached: true},
+		{name: "the upstream rejects the proxy's credential", upstream: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) },
+			status: http.StatusOK, outcome: audit.Failure, reason: "upstream_refused", reached: true},
+		{name: "the upstream refuses the proxy with a JSON-RPC answer of its own", upstream: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"missing role"}}`))
+		}, status: http.StatusOK, outcome: audit.Failure, reason: "upstream_refused", reached: true},
+		{name: "the upstream refuses a call too large to answer by its id", body: strings.Replace(toolCall, `{}}}`, `{"pad":"`+strings.Repeat("x", 64<<10)+`"}}}`, 1),
+			upstream: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
+			status:   http.StatusBadGateway, outcome: audit.Failure, reason: "upstream_refused", reached: true},
 		{name: "the upstream does not answer in time", env: []string{"BYWARD_UPSTREAM_HEADER_TIMEOUT=1s"},
 			upstream: func(_ http.ResponseWriter, r *http.Request) {
 				select {
 				case <-r.Context().Done():
 				case <-time.After(10 * time.Second):
 				}
-			}, status: http.StatusOK, outcome: audit.Success, minMS: 1000, reached: true},
+			}, status: http.StatusOK, outcome: audit.Failure, reason: "upstream_timeout", minMS: 1000, reached: true},
 		// Not the request's failure, as the request line logs none (docs/reference/observability.md).
 		{name: "the client goes away", gone: true, status: 499, outcome: audit.Success, reached: true},
 		// Refused by the proxy after Guard: still audited, with no assertion minted.
@@ -152,7 +164,7 @@ func TestEveryAdmittedRequestToAnHTTPUpstreamIsAuditedOnceWithItsUserAndAssertio
 			if len(lines) != 1 {
 				t.Fatalf("request lines %v", lines)
 			}
-			want := map[string]any{"log.type": "audit", "event": audit.MCPRequestHandled, "outcome": tc.outcome, "status": float64(tc.status),
+			want := map[string]any{"log.type": "audit", "event": audit.MCPRequestHandled, "outcome": tc.outcome, "reason": tc.reason, "status": float64(tc.status),
 				"user_key": "tid:oid", "client_id": "claude-code", "principal_type": "user", "grant_id": "g1", "idp": "entra",
 				"mcp_method": "tools/call", "mcp_name": "météo", "request_id": lines[0]["request_id"]}
 			if tc.reached {
@@ -425,6 +437,18 @@ func TestAssertionsMintedConcurrentlyForOneRequestAreAuditedOnceWithOneOfThem(t 
 	}
 }
 
+// The record of a call answered unavailable keeps where it was routed and the permission rule that
+// allowed it, so an operator sees whose call failed and where (#1252).
+func TestAFailedCallsRecordKeepsItsRoutingAndRule(t *testing.T) {
+	h := &handled{kind: gateway.Tools, upstream: "b", routed: "y", rule: "b.tools[0]", failed: gateway.FailedUnavailable}
+	var e audit.Event
+	h.fill(&e)
+	if e.Outcome != audit.Failure || e.Reason != "upstream_unavailable" || e.Upstream != "b" || e.MCPTool != "y" || e.PermissionRule != "b.tools[0]" {
+		t.Errorf("the record has outcome %q, reason %q, upstream %q, mcp_tool %q, permission_rule %q; want a failure, upstream_unavailable, b, y and b.tools[0]",
+			e.Outcome, e.Reason, e.Upstream, e.MCPTool, e.PermissionRule)
+	}
+}
+
 // A relayed answer is routed before the replica holding its call refuses its requestState: the
 // record of that refusal names no upstream, routed tool or permission rule, as a refusal at the
 // replica the answer reached does not (#1184).
@@ -436,5 +460,30 @@ func TestARequestStateRefusedAfterItsRelayedAnswerWasRoutedRecordsNoRouting(t *t
 	if e.Outcome != audit.Failure || e.Reason != "request_state_expired" || e.Upstream != "" || e.MCPTool != "" || e.PermissionRule != "" {
 		t.Errorf("the record has outcome %q, reason %q, upstream %q, mcp_tool %q, permission_rule %q; want a failure, request_state_expired and no routing",
 			e.Outcome, e.Reason, e.Upstream, e.MCPTool, e.PermissionRule)
+	}
+}
+
+// A request whose client goes away after byward answered it in its upstream's place is no failure, and
+// has no reason (#1261).
+func TestARequestItsClientLeavesAfterBywardAnsweredItIsNoFailure(t *testing.T) {
+	for _, leaves := range []bool{false, true} {
+		var logs bytes.Buffer
+		ctx, leave := context.WithCancel(t.Context())
+		h := auditRequests(audit.New(logging.New(&logs, "json"), nil, time.Now), "entra", func(string) bool { return true }, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			answer.MarkProxyAnswer(r.Context(), answer.FailedTimeout)
+			w.WriteHeader(http.StatusOK)
+			if leaves {
+				leave()
+			}
+		}))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", nil))
+		leave()
+		outcome, reason := audit.Failure, any("upstream_timeout")
+		if leaves {
+			outcome, reason = audit.Success, nil
+		}
+		if recs := auditRecords(t, logs.String(), audit.MCPRequestHandled); len(recs) != 1 || recs[0]["outcome"] != outcome || recs[0]["reason"] != reason {
+			t.Errorf("client leaves %v: records %v; want one, outcome %v, reason %v", leaves, recs, outcome, reason)
+		}
 	}
 }

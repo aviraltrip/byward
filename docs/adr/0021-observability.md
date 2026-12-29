@@ -1,6 +1,6 @@
 # ADR-0021: Observability — redacted logs, an audit stream, one request ID, telemetry off by default
 
-- Status: Accepted; amended 2026-11-06; amended by ADR-0036 (§15)
+- Status: Accepted; amended 2026-11-06; amended by ADR-0036 (§15); amended 2026-12-29 (§3)
 - Date: 2026-11-06
 - Issue: #21 (F20)
 
@@ -58,6 +58,16 @@ Runtime (2026-11-06):
    so a tool's arguments and result are never in it, and the header values are what the client
    claims (ADR-0004 §3). It is an audit event, not fields on the request line, because that line is
    written outside authentication.
+   _Amended 2026-12-29 (#1261):_ the outcome of `mcp_request_handled` no longer follows the HTTP status
+   alone. A request byward answers in its upstream's place, mostly over HTTP 200 (ADR-0025, ADR-0018 §7),
+   is a failure with a reason of a closed set: `upstream_refused` (401 or 403), `upstream_timeout`,
+   `upstream_exited` (a stdio process that exits while the request waits; in direct mode, one that
+   exits on the client's `initialize` before it writes anything, or before it answers byward's
+   `server/discover` probe, gives a 502 with no reason; for a gateway resource see ADR-0036 §15) or `downstream_token_refused` (ADR-0017 §5, which keeps its own
+   event). As a success it hid an upstream outage from an alert on failures. It still reads no body: a
+   JSON-RPC error the upstream itself gives over 200 stays a success. A request ended by its client or by
+   byward's shutdown is no failure. One case is left out: a 2026-07-28 stdio upstream's response that
+   names no one request, which byward answers with an error, stays a success.
    _Amended by ADR-0036 (§15, built after v0.7):_ in gateway mode the gateway reads a request's JSON-RPC
    method and its tool, prompt or resource name from the body, and logs and the audit take only these
    two from it; nothing else of a body reaches them.

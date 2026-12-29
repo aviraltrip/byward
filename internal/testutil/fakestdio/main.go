@@ -385,7 +385,8 @@ var probeTools bool
 //	tools/call   of the tool "elicit": an elicitation/create request to the client with
 //	             params.arguments as its params; the result is the client's answer. With -tools,
 //	             of env, open or tokenat: what probeTools says. Any other tool is held like "hold",
-//	             silently
+//	             silently. With "crash": true among its arguments, any tool exits as "crash" does,
+//	             and with "log": true "elicit" sends a notifications/message after its request
 //	hold         no answer until a later "release" request
 //	release      answers itself and every held request
 //	announce     the result, then a notifications/message after 50 ms (outside any request)
@@ -577,6 +578,10 @@ func serveMCP() {
 				Arguments json.RawMessage `json:"arguments"`
 			}
 			_ = json.Unmarshal(m.Params, &call)
+			var args struct{ Crash, Log bool }
+			if _ = json.Unmarshal(call.Arguments, &args); args.Crash {
+				os.Exit(3)
+			}
 			if text, ok := probeTool(call.Name, call.Arguments); ok && probeTools {
 				result(m.ID, map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}})
 				break
@@ -589,6 +594,9 @@ func serveMCP() {
 			id := json.RawMessage(fmt.Sprintf(`"srv-%d"`, n))
 			asks[string(id)] = m.ID
 			write(message{ID: id, Method: "elicitation/create", Params: call.Arguments})
+			if args.Log {
+				write(message{Method: "notifications/message", Params: json.RawMessage(`{"level":"info","data":"waiting"}`)})
+			}
 		case "release":
 			for _, id := range held {
 				result(id, "released")

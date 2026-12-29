@@ -72,18 +72,18 @@ func relayCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 func (g *Gateway) relayUntil(c stateClaims) time.Time { return c.expires().Add(g.c.ParkFor) }
 
 // spend spends the round c resumes here, in the store relay when there is one, so an answer relayed
-// at another replica cannot resume it too. false: it was spent already, or the store failed.
-func (g *Gateway) spend(ctx context.Context, c stateClaims) bool {
+// at another replica cannot resume it too: ErrConsumed when it was spent already or expired.
+func (g *Gateway) spend(ctx context.Context, c stateClaims) error {
 	if g.c.Relay == nil {
-		return true // one replica: the park table's take spends it
+		return nil // one replica: the park table's take spends it
+	}
+	now := g.c.Now()
+	if !now.Before(c.expires()) { // as putRelayed: it expired since its state was opened
+		return store.ErrConsumed
 	}
 	rctx, cancel := relayCtx(ctx)
 	defer cancel()
-	err := g.c.Relay.SpendRound(rctx, c.round(), g.c.Now(), c.expires())
-	if err != nil && !errors.Is(err, store.ErrConsumed) {
-		g.c.Log.WarnContext(ctx, "gateway relay: a round not spent", "error", err)
-	}
-	return err == nil
+	return g.c.Relay.SpendRound(rctx, c.round(), now, c.expires())
 }
 
 // seal seals v for the relay until exp, as the raw box: the store bounds what it holds by bytes, so
@@ -101,15 +101,27 @@ func (g *Gateway) open(raw []byte) ([]byte, error) {
 	return g.c.Parks.Relay.Open(base64.RawURLEncoding.EncodeToString(raw))
 }
 
+// errUnpicked: the replica holding the call did not take its answer within PickupWait, and the answer
+// was taken back, so it reached no upstream. errNoOutcome: that replica took the answer, and no
+// outcome came before the rows expired or the request ended.
+var (
+	errUnpicked  = errors.New("the answer was not picked up")
+	errNoOutcome = errors.New("no outcome came")
+)
+
 // relayAnswer puts the client's answer to the call c resumes, held at another replica, in the store
 // relay, waits for that replica's outcome, and answers req with it. A round already spent or expired
 // gets -32602 expired; so does one whose replica does not take the answer within PickupWait, one
 // whose call was gone there (resumeRelayed's own refusal), and one whose outcome does not come
 // before relayUntil (P5-10: that replica died after it took it). The first three reached no
 // upstream, and StateRefused is told; an answer that replica took may have reached its upstream, so
-// its routing stands (#1184).
+// its routing stands (#1184). One whose answer the store did not take, or whose outcome does not
+// open here or is no answer, is answered unavailable.
 func (g *Gateway) relayAnswer(w http.ResponseWriter, req request, k *Kind, c stateClaims, rule string, result json.RawMessage) {
 	ctx := req.r.Context()
+	if g.c.Routed != nil { // refuseState drops the routing again
+		g.c.Routed(req.r, k, c.Upstream, c.Original, rule)
+	}
 	err := g.putRelayed(ctx, c, relayAnswer{Result: result})
 	switch {
 	case errors.Is(err, store.ErrConsumed):
@@ -117,22 +129,26 @@ func (g *Gateway) relayAnswer(w http.ResponseWriter, req request, k *Kind, c sta
 		return
 	case err != nil:
 		g.c.Log.WarnContext(ctx, "gateway relay: an answer not put", "upstream", c.Upstream, "error", err)
-		writeJSON(w, http.StatusOK, unavailable(req.id, k, c.Upstream))
+		g.fail(w, req, k, c.Upstream, FailedUnavailable)
 		return
 	}
-	if g.c.Routed != nil {
-		g.c.Routed(req.r, k, c.Upstream, c.Original, rule)
-	}
-	out, ok, unpicked := g.awaitOutcome(ctx, c)
+	out, err := g.awaitOutcome(ctx, c)
 	switch {
-	case unpicked:
+	case errors.Is(err, errUnpicked):
 		g.refuseState(w, req, k, StateExpired)
 		return
-	case !ok: // taken, so it may have reached its upstream: not a refused state
+	case errors.Is(err, errNoOutcome): // taken, so it may have reached its upstream: not a refused state
 		writeJSON(w, http.StatusOK, stateRefusal(req.id, StateExpired))
+		return
+	case err != nil:
+		g.c.Log.WarnContext(ctx, "gateway relay: an outcome that does not open", "upstream", c.Upstream, "error", err)
+		g.fail(w, req, k, c.Upstream, FailedUnavailable)
 		return
 	case bytes.Equal(out, stateRefusal(nil, StateExpired)): // resumeRelayed's, or an upstream's error that copies it byte for byte
 		g.refuseState(w, req, k, StateExpired)
+		return
+	case bytes.Equal(out, unavailable(nil, k, c.Upstream)): // resumeRelayed's, or an upstream's answer that copies it byte for byte
+		g.fail(w, req, k, c.Upstream, FailedUnavailable)
 		return
 	}
 	// The replica holding the call answered a request it never saw: the answer is this request's.
@@ -141,7 +157,7 @@ func (g *Gateway) relayAnswer(w http.ResponseWriter, req request, k *Kind, c sta
 	var res response
 	if err := json.Unmarshal(out, &res); err != nil || (res.Result == nil) == (res.Error == nil) {
 		g.c.Log.WarnContext(ctx, "gateway relay: an outcome unreadable", "upstream", c.Upstream, "error", err)
-		writeJSON(w, http.StatusOK, unavailable(req.id, k, c.Upstream))
+		g.fail(w, req, k, c.Upstream, FailedUnavailable)
 		return
 	}
 	writeJSON(w, http.StatusOK, g.prefixLinks(req, k, c.Upstream, res).withID(req.id))
@@ -175,9 +191,10 @@ func (g *Gateway) relayRefusal(ctx context.Context, c stateClaims) {
 }
 
 // awaitOutcome waits for the outcome of the round c resumes, its answer relayed, and is its body;
-// false when there is none to give: the answer was taken back unpicked after PickupWait, which the
-// third result tells (it reached no upstream), its rows expired (relayUntil), or ctx ended.
-func (g *Gateway) awaitOutcome(ctx context.Context, c stateClaims) ([]byte, bool, bool) {
+// errUnpicked, errNoOutcome (its rows expired, relayUntil, or ctx ended), or open's error for an
+// outcome that does not open: its row was damaged, for the replica that sealed it used the key of the
+// requestState this one opened.
+func (g *Gateway) awaitOutcome(ctx context.Context, c stateClaims) ([]byte, error) {
 	wctx, stop := context.WithCancel(ctx)
 	defer stop()
 	wake := g.c.Relay.Wakeups(wctx, g.replica)
@@ -192,16 +209,11 @@ func (g *Gateway) awaitOutcome(ctx context.Context, c stateClaims) ([]byte, bool
 			g.c.Log.WarnContext(ctx, "gateway relay: an outcome not read", "upstream", c.Upstream, "error", err)
 		}
 		if ok {
-			out, err := g.open(raw)
-			if err != nil {
-				g.c.Log.WarnContext(ctx, "gateway relay: an outcome that does not open", "upstream", c.Upstream, "error", err)
-				return nil, false, false
-			}
-			return out, true, false
+			return g.open(raw)
 		}
 		now := g.c.Now()
 		if !now.Before(g.relayUntil(c)) {
-			return nil, false, false
+			return nil, errNoOutcome
 		}
 		if !picked && !now.Before(pickupBy) {
 			rctx, cancel := relayCtx(ctx)
@@ -212,14 +224,14 @@ func (g *Gateway) awaitOutcome(ctx context.Context, c stateClaims) ([]byte, bool
 				g.c.Log.WarnContext(ctx, "gateway relay: an answer not taken back", "upstream", c.Upstream, "error", err)
 			case back:
 				g.c.Log.InfoContext(ctx, "gateway relay: the replica holding a parked call did not take its answer", "upstream", c.Upstream)
-				return nil, false, true
+				return nil, errUnpicked
 			default:
 				picked = true // taken: its outcome comes, or its rows expire (P5-10)
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false, false
+			return nil, errNoOutcome
 		case _, open := <-wake:
 			if !open {
 				wake = nil
@@ -303,7 +315,14 @@ func (g *Gateway) resumeRelayed(a store.RelayAnswer) {
 	p.timer.Stop()
 	cctx, cancel := context.WithDeadline(ctx, a.Expires)
 	defer cancel()
-	g.putOutcome(ctx, a, g.proceed(cctx, p.x.r, p, ra.Result, nil, nil)) // the waiting replica prefixes links
+	// The waiting replica prefixes links. No other reason than unavailable goes back: past its park, only
+	// a stdio upstream's call has one, and only a store shared by replicas relays, which serves no stdio
+	// upstream (ADR-0007 §4).
+	out, _ := g.proceed(cctx, p.x.r, p, ra.Result, nil, nil)
+	if out == nil {
+		out = unavailable(nil, p.k, p.upstream) // which that replica reads as the call's failure (relayAnswer)
+	}
+	g.putOutcome(ctx, a, out)
 }
 
 // putOutcome puts body, the outcome of a's round, back for the replica waiting for it.

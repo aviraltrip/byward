@@ -606,8 +606,8 @@ func TestAResumedCallItsClientGivesUpOnIsCancelled(t *testing.T) {
 
 // unavailableIn fails t unless out is the upstream l's unavailable answer to request 7 (postAs's ID)
 // in pk's kind's shape: a tool's result with isError, a prompt's or resource's JSON-RPC error -32603
-// and no result.
-func unavailableIn(t *testing.T, pk parkKind, out map[string]any) {
+// and no result; and ev was told Failed of it once, as FailedUnavailable (#1252).
+func unavailableIn(t *testing.T, pk parkKind, out map[string]any, ev *events) {
 	t.Helper()
 	res, _ := out["result"].(map[string]any)
 	e, _ := out["error"].(map[string]any)
@@ -615,6 +615,9 @@ func unavailableIn(t *testing.T, pk parkKind, out map[string]any) {
 	if out["id"] != float64(7) || pk.k == Tools && (res["isError"] != true || !strings.Contains(callText(res), "The upstream l is temporarily unavailable")) ||
 		pk.k != Tools && (res != nil || e["code"] != float64(-32603) || !strings.Contains(msg, "The upstream l is temporarily unavailable")) {
 		t.Errorf("the %s answered %v, want the upstream l unavailable in a %s's shape", pk.k.Noun, out, pk.k.Noun)
+	}
+	if failed := ev.recorded(&ev.failed); !slices.Equal(failed, []string{pk.k.Noun + " " + FailedUnavailable}) {
+		t.Errorf("Failed was told %q, want the %s once, %s (#1252)", failed, pk.k.Noun, FailedUnavailable)
 	}
 }
 
@@ -625,12 +628,12 @@ func TestAParkedCallWhoseAnswerTheUpstreamRefusesEnds(t *testing.T) {
 		t.Run(pk.k.Noun, func(t *testing.T) {
 			clock := fakeclock.New(time.Now())
 			l := &fakelegacy.Upstream{Ask: "elicitation/create"}
-			g := legacyUpGateway(t, clock, l, withParks(t, clock))
+			g, ev := legacyUpGatewayEvents(t, clock, l, withParks(t, clock))
 			state := inputRequired(t, served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
 			l.Lock()
 			l.FailAck = http.StatusInternalServerError
 			l.Unlock()
-			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)))
+			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)), ev)
 			endedAtUpstream(t, l)
 		})
 	}
@@ -643,9 +646,9 @@ func TestAResumedCallWhoseUpstreamThenFailsIsUnavailable(t *testing.T) {
 		t.Run(pk.k.Noun, func(t *testing.T) {
 			clock := fakeclock.New(time.Now())
 			l := &fakelegacy.Upstream{Ask: "elicitation/create", CallPad: 2000}
-			g := legacyUpGateway(t, clock, l, withParks(t, clock), func(c *Config) { c.MaxCallBytes = 1000 })
+			g, ev := legacyUpGatewayEvents(t, clock, l, withParks(t, clock), func(c *Config) { c.MaxCallBytes = 1000 })
 			state := inputRequired(t, served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
-			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)))
+			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)), ev)
 			if answers := len(l.Answered()); answers != 1 {
 				t.Errorf("the upstream got %d answers, want the one it acknowledged", answers)
 			}
@@ -655,23 +658,36 @@ func TestAResumedCallWhoseUpstreamThenFailsIsUnavailable(t *testing.T) {
 
 // A call that cannot be parked, its requestState not sealed (here by a box whose clock is a park time
 // ahead, so every state would be expired), is not answered input_required: its client gets
-// unavailable in its kind's shape, and the call is cancelled at the upstream.
+// unavailable in its kind's shape, and the call is cancelled at the upstream. So is one that cannot
+// be parked at a later round, the box's clock moving ahead only once its client has answered the
+// first (#1252).
 func TestACallThatCannotBeParkedIsUnavailable(t *testing.T) {
 	for _, pk := range parkKinds {
-		t.Run(pk.k.Noun, func(t *testing.T) {
-			clock := fakeclock.New(time.Now())
-			l := &fakelegacy.Upstream{Ask: "elicitation/create"}
-			g := legacyUpGateway(t, clock, l, withParks(t, clock), func(c *Config) {
-				ahead := func() time.Time { return clock.Now().Add(c.ParkFor) }
-				box, err := token.NewBox(legacyRing(t), token.PurposeRequestState, ahead)
-				if err != nil {
-					t.Fatal(err)
+		for _, later := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/later round %t", pk.k.Noun, later), func(t *testing.T) {
+				clock := fakeclock.New(time.Now())
+				l := &fakelegacy.Upstream{Ask: "elicitation/create", Rounds: 2}
+				g, ev := legacyUpGatewayEvents(t, clock, l, withParks(t, clock), func(c *Config) {
+					ahead := func() time.Time {
+						if later && len(l.Answered()) == 0 {
+							return clock.Now()
+						}
+						return clock.Now().Add(c.ParkFor)
+					}
+					box, err := token.NewBox(legacyRing(t), token.PurposeRequestState, ahead)
+					if err != nil {
+						t.Fatal(err)
+					}
+					c.Parks.Box = box
+				})
+				out := served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`))
+				if later {
+					out = served(g, "tid:oid", pk.k.call, resumeOf(pk.call, inputRequired(t, out), "1"), elicits(`{}`))
 				}
-				c.Parks.Box = box
+				unavailableIn(t, pk, out, ev)
+				endedAtUpstream(t, l)
 			})
-			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
-			endedAtUpstream(t, l)
-		})
+		}
 	}
 }
 

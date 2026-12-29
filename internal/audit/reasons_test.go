@@ -32,9 +32,11 @@ type reasonSet struct {
 var reasonSets = []reasonSet{
 	{dir: "internal/gateway", first: "OmittedTimeout", metric: "byward_gateway_upstream_omitted_total", event: "upstream_omitted"},
 	{dir: "internal/gateway", first: "AskNotDeclared", metric: "byward_gateway_upstream_request_refused_total", event: "upstream_request_refused"},
-	// handled.fill (#1184); its other reasons, refused_ and unknown_ before the routed kind's noun (tool,
+	// handled.fill (#1184); its reasons refused_ and unknown_, before the routed kind's noun (tool,
 	// prompt, resource), are no const block.
 	{dir: "internal/gateway", first: "StateUnreadable", event: "mcp_request_handled", prefix: "request_state_"},
+	{dir: "internal/gateway", first: "FailedUnavailable", event: "mcp_request_handled"},     // handled.fill (#1252)
+	{dir: "internal/upstream/answer", first: "FailedRefused", event: "mcp_request_handled"}, // handled.fill (#1261)
 	{dir: "internal/idp", first: "AlertCredentialUnusable", metric: "byward_idp_alerts_total"},
 	{dir: "internal/apptoken", first: "Accepted", metric: "byward_app_tokens_total", byEvent: true, event: "app_token_rejected", notEvent: []string{"accepted"},
 		skip: []string{"denied_"}}, // the prefix of the gate's refusals, denied_<rule>

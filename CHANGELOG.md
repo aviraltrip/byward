@@ -235,6 +235,24 @@ What changed in each byward release, for the operators who run it. The format fo
   resource's), `request_state_other_caller`, `request_state_other_tool` or `request_state_expired`,
   and no upstream. An alert on `mcp_request_handled` failures now also counts these refusals. The
   client's answer, a `-32602` over HTTP 200, is unchanged. Not breaking: the record gains information.
+- **A gateway call to an unavailable upstream is audited as a failure** ([#1252](https://github.com/byward-dev/byward/issues/1252)).
+  Its `mcp_request_handled` record had `outcome` `success` and no `reason`, like a call that worked.
+  It now has `outcome` `failure` and `reason` `upstream_unavailable`, or `busy` when byward's own cap
+  refused it, and still names the upstream and the tool, prompt or resource. An alert on
+  `mcp_request_handled` failures now also counts these calls. The client's answer, over HTTP 200, is
+  unchanged but for one rare case: a call that waited for its client's answer, whose result another
+  replica passed back through the store and which cannot be opened, is answered that its upstream is
+  temporarily unavailable, not `-32602` expired. Not breaking: the record gains information.
+- **A request the upstream refuses, times out on or exits on is audited as a failure** ([#1261](https://github.com/byward-dev/byward/issues/1261)).
+  byward answers such a request itself, mostly over HTTP 200, and its `mcp_request_handled` record had
+  `outcome` `success`, in direct and gateway mode. It now has `outcome` `failure` and `reason`
+  `upstream_refused` (the upstream's 401 or 403), `upstream_timeout`, `upstream_exited` (its stdio
+  process exited), or `downstream_token_refused` when byward got no downstream token for it. An alert on
+  `mcp_request_handled` failures may count more than before. The client's answer is unchanged but for one
+  rare case: when the store fails as a client answers a waiting gateway call at the replica holding it,
+  the client is told that the upstream is temporarily unavailable, not `-32602` expired. It may send the
+  same answer again, which works unless the store had taken the first one before it failed. Not breaking:
+  the record gains information.
 
 ### Security
 

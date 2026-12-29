@@ -1,8 +1,11 @@
 package gateway
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +37,79 @@ func TestOnlyBywardsOwnCapLeavesAnUpstreamOutAsBusy(t *testing.T) {
 			defer ev.mu.Unlock()
 			if !slices.Equal(ev.omitted, []string{c.want}) {
 				t.Fatalf("omitted %v, want %s", ev.omitted, c.want)
+			}
+		})
+	}
+}
+
+// A call that byward's own cap stops at the session it must open first, at a 2025-11-25 upstream, is
+// busy too: the cap refused the call, whichever of its requests it met (#1252).
+func TestBywardsCapOnTheInitializeOfACallFailsItAsBusy(t *testing.T) {
+	clock := fakeclock.New(time.Now())
+	l := &fakelegacy.Upstream{}
+	var full atomic.Bool
+	g, ev := legacyUpGatewayEvents(t, clock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if full.Load() && strings.Contains(string(body), `"initialize"`) {
+			answer.Busy(w, r, "1")
+			return
+		}
+		l.ServeHTTP(w, r)
+	}), withParks(t, clock))
+	served(g, "tid:oid", Tools.list, "")
+	full.Store(true)
+	out := served(g, "tid:oid", Tools.call, `"name":"l_x"`, elicits(`{}`)) // a client that elicits needs a session of its own
+	if failed := ev.recorded(&ev.failed); !slices.Equal(failed, []string{"tool " + FailedBusy}) {
+		t.Errorf("Failed was told %q, want [tool %s]; the call got %v", failed, FailedBusy, out)
+	}
+}
+
+// A call answered unavailable is busy only when byward's own cap refused it, or the list its upstream
+// was left out for (#1252); an upstream's own 503 is upstream_unavailable, as for a list.
+func TestOnlyBywardsOwnCapFailsACallAsBusy(t *testing.T) {
+	// The refusals of TestOnlyBywardsOwnCapLeavesAnUpstreamOutAsBusy (a 2nd copy).
+	ownCap := func(w http.ResponseWriter, r *http.Request) { answer.Busy(w, r, "1") }
+	upstreams503 := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+	}
+	for _, c := range []struct {
+		name   string
+		refuse http.HandlerFunc
+		list   bool // the refusal starts with a list, which leaves the upstream out before the call
+		want   string
+	}{
+		{"byward's cap refused the call", ownCap, false, FailedBusy},
+		{"byward's cap refused the list before it", ownCap, true, FailedBusy},
+		{"the upstream's own 503", upstreams503, false, FailedUnavailable},
+		{"the upstream's own 503 to the list before it", upstreams503, true, FailedUnavailable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, ev := newGateway(t, time.Now)
+			var refusing atomic.Bool
+			var calls atomic.Int32
+			up := &fakeUpstream{name: "a", tools: []string{"x"}}
+			setUpstreams(g, Upstream{Name: "a", Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Mcp-Method") == Tools.call {
+					calls.Add(1)
+				}
+				if refusing.Load() {
+					c.refuse(w, r)
+					return
+				}
+				up.ServeHTTP(w, r)
+			})})
+			post(g, Tools.list, "", time.Time{}) // a's last good list
+			refusing.Store(true)
+			wantCalls := int32(1)
+			if c.list {
+				post(g, Tools.list, "", time.Time{})
+				wantCalls = 0
+			}
+			post(g, Tools.call, `"name":"a_x"`, time.Time{})
+			if failed := ev.recorded(&ev.failed); !slices.Equal(failed, []string{"tool " + c.want}) || calls.Load() != wantCalls {
+				t.Errorf("Failed was told %q after %d calls sent, want [tool %s] after %d", failed, calls.Load(), c.want, wantCalls)
 			}
 		})
 	}

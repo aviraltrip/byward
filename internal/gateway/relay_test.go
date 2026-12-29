@@ -1,14 +1,18 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +21,7 @@ import (
 	"github.com/byward-dev/byward/internal/testutil/fakeclock"
 	"github.com/byward-dev/byward/internal/testutil/fakelegacy"
 	"github.com/byward-dev/byward/internal/token"
+	"github.com/byward-dev/byward/internal/upstream/answer"
 )
 
 // withRelay is a Config edit: calls park as withParks has it, their states and relay rows sealed by
@@ -215,7 +220,7 @@ func TestCloseEndsTheRelaysPickUpBeforeTheLifetimeEnds(t *testing.T) {
 // When the replica holding the call took the answer but no outcome comes, as when it died after it
 // took it (P5-10), the waiting replica waits until the relay rows expire, a park time after the
 // round, then tells the client to call again. The answer reached its upstream, so the waiting
-// replica keeps its routing and tells StateRefused nothing (#1184).
+// replica keeps its routing and tells StateRefused (#1184) and Failed (#1252) nothing.
 func TestAnAnswerTakenWhoseOutcomeNeverComesEndsAParkTimeAfterItsRound(t *testing.T) {
 	clock := fakeclock.New(time.Now())
 	l := &fakelegacy.Upstream{Ask: "elicitation/create", Stall: true} // the call never ends after its answer
@@ -237,6 +242,9 @@ func TestAnAnswerTakenWhoseOutcomeNeverComesEndsAParkTimeAfterItsRound(t *testin
 	}
 	if routed, refused := ev.recorded(&ev.routed), ev.takeStateRefused(); !slices.Equal(routed, []string{"l/x"}) || len(refused) != 0 {
 		t.Errorf("the waiting replica told Routed %q and StateRefused %q, want [l/x] and nothing", routed, refused)
+	}
+	if failed := ev.recorded(&ev.failed); len(failed) != 0 { // the upstream may have run the call: nobody knows (ADR-0036 §15)
+		t.Errorf("Failed was told %q, want nothing", failed)
 	}
 }
 
@@ -339,9 +347,9 @@ func TestARelayedAnswerOfAnotherGatewayResourceIsNotTaken(t *testing.T) {
 		if err := put.putRelayed(t.Context(), c, relayAnswer{Result: json.RawMessage(`{"action":"accept","content":{"n":1}}`)}); err != nil {
 			t.Fatal(err)
 		}
-		out, ok, _ := put.awaitOutcome(t.Context(), c)
-		if want := unavailable(nil, Tools, "l"); !ok || string(out) != string(want) {
-			t.Errorf("the row of resource %q answered %s (%v), want the call unavailable: %s", put.c.Resource, out, ok, want)
+		out, err := put.awaitOutcome(t.Context(), c)
+		if want := unavailable(nil, Tools, "l"); err != nil || string(out) != string(want) {
+			t.Errorf("the row of resource %q answered %s (%v), want the call unavailable: %s", put.c.Resource, out, err, want)
 		}
 		waitFor(t, func() bool { // the upstream told this call is cancelled, as endedAtUpstream checks a first one
 			cancels, done := l.Cancelled()
@@ -415,5 +423,344 @@ func TestARoundAnsweredAtBothReplicasAtOnceResumesTheCallOnce(t *testing.T) {
 		if answers := len(l.Answered()); resumed != 1 || answers != 1 {
 			t.Fatalf("answered %v: %d resumed, the upstream got %d answers; want one of each", outs, resumed, answers)
 		}
+	}
+}
+
+// brokenRelay is a store relay that fails: put, when set, is each PutAnswer's error; outcome, when
+// set, replaces the body of each outcome taken.
+type brokenRelay struct {
+	store.Relay
+	put     error
+	outcome func() []byte
+	spend   error // when set, each SpendRound's error
+	spent   bool  // with spend, the round is spent all the same: the store committed, and its answer was lost
+}
+
+func (b *brokenRelay) SpendRound(ctx context.Context, r store.RelayRound, now, expires time.Time) error {
+	if b.spend != nil {
+		if b.spent {
+			_ = b.Relay.SpendRound(ctx, r, now, expires)
+		}
+		return b.spend
+	}
+	return b.Relay.SpendRound(ctx, r, now, expires)
+}
+
+func (b *brokenRelay) PutAnswer(ctx context.Context, a store.RelayAnswer, now time.Time) error {
+	if b.put != nil {
+		return b.put
+	}
+	return b.Relay.PutAnswer(ctx, a, now)
+}
+
+func (b *brokenRelay) TakeOutcome(ctx context.Context, r store.RelayRound, now time.Time) ([]byte, bool, error) {
+	out, ok, err := b.Relay.TakeOutcome(ctx, r, now)
+	if ok && b.outcome != nil {
+		out = b.outcome()
+	}
+	return out, ok, err
+}
+
+// A call answered at another replica than the one holding it, and then answered unavailable, is told
+// to Failed at the replica its client reached, once and with its routing, as one resumed where it is
+// held is (#1252): its upstream failed it there, the store took no answer, or its outcome is unreadable or
+// does not open.
+func TestACallAnsweredAtAnotherReplicaThatFailsIsReportedAsFailedThere(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(relay *brokenRelay, other func() *Gateway, c *Config)
+	}{
+		{"its upstream failed it", func(_ *brokenRelay, _ func() *Gateway, c *Config) { c.MaxCallBytes = 1000 }},
+		{"its answer was not put", func(b *brokenRelay, _ func() *Gateway, _ *Config) { b.put = errors.New("the store is down") }},
+		{"its outcome is unreadable", func(b *brokenRelay, other func() *Gateway, _ *Config) {
+			b.outcome = func() []byte { sealed, _ := other().seal([]byte(`{}`), time.Now().Add(time.Hour)); return sealed }
+		}},
+		{"its outcome does not open", func(b *brokenRelay, _ func() *Gateway, _ *Config) { // sealed with another key, as a damaged row reads
+			rows, err := token.NewBox(legacyRing(t), token.PurposeRelay, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.outcome = func() []byte {
+				sealed, _ := (&Gateway{c: Config{Parks: Parks{Relay: rows}}}).seal([]byte(`{"jsonrpc":"2.0","id":null,"result":{}}`), time.Now().Add(time.Hour))
+				return sealed
+			}
+		}},
+	} {
+		for _, pk := range parkKinds {
+			t.Run(tc.name+"/"+pk.k.Noun, func(t *testing.T) {
+				clock := fakeclock.New(time.Now())
+				l := &fakelegacy.Upstream{Ask: "elicitation/create", CallPad: 2000}
+				relay := &brokenRelay{Relay: memory.New()}
+				var other *Gateway
+				owner, other, ev := replicasEvents(t, clock, l, relay, func(c *Config) { tc.fault(relay, func() *Gateway { return other }, c) })
+				state := inputRequired(t, served(owner, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
+				unavailableIn(t, pk, served(other, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)), ev)
+				if routed, refused := ev.recorded(&ev.routed), ev.takeStateRefused(); !slices.Equal(routed, []string{"l/" + pk.own}) || len(refused) != 0 {
+					t.Errorf("told Routed %q and StateRefused %q, want [l/%s] and nothing", routed, refused, pk.own)
+				}
+			})
+		}
+	}
+}
+
+// A call answered at the replica holding it, whose round the store fails to spend, is unavailable, as
+// one whose answer the store does not take at another replica is, not an expired requestState: told to
+// Failed with its routing. The call stays parked, so the same answer resumes it once the store is back
+// (#1261).
+func TestACallWhoseRoundTheStoreFailsToSpendIsUnavailableAndStaysParked(t *testing.T) {
+	for _, pk := range parkKinds {
+		t.Run(pk.k.Noun, func(t *testing.T) {
+			clock := fakeclock.New(time.Now())
+			l := &fakelegacy.Upstream{Ask: "elicitation/create"}
+			relay := &brokenRelay{Relay: memory.New()}
+			g, ev := legacyUpGatewayEvents(t, clock, l, withRelay(t, clock, legacyRing(t), relay))
+			state := inputRequired(t, served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
+			relay.spend = errors.New("the store is down")
+			unavailableIn(t, pk, served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)), ev)
+			if refused := ev.takeStateRefused(); len(refused) != 0 || len(l.Answered()) != 0 {
+				t.Errorf("told StateRefused %q, and the upstream got %d answers; want neither", refused, len(l.Answered()))
+			}
+			if routed := ev.recorded(&ev.routed); !slices.Equal(routed, []string{"l/" + pk.own, "l/" + pk.own}) {
+				t.Errorf("told Routed %q, want the call and its resume", routed)
+			}
+			relay.spend = nil
+			if out := served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`)); out["result"] == nil || len(l.Answered()) != 1 {
+				t.Errorf("once the store is back, answered %v after %d answers; want the call's result after one", out, len(l.Answered()))
+			}
+		})
+	}
+}
+
+// bywardAnswers is next behind see, which looks at each request and its body first and may answer it in
+// next's place, mostly as byward does; next serves the others.
+func bywardAnswers(next http.Handler, see func(w http.ResponseWriter, r *http.Request, body []byte) (answered bool)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if !see(w, r, body) {
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// A parked call whose stdio process exits is told to Failed as that, once (#1261): after the client's
+// answer, when the client gets the answer byward gave in the process's place, or, if the stream ends
+// without one, is told the upstream is unavailable; and while the call was parked, when the answer
+// cannot be passed on and the client is told the same.
+func TestAResumedCallWhoseProcessExitedIsToldToFailedAsExited(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		parked, unanswered bool
+	}{{name: "after the answer"}, {name: "after the answer, its stream unanswered", unanswered: true}, {name: "while parked", parked: true}} {
+		for _, pk := range parkKinds {
+			t.Run(pk.k.Noun+"/"+tc.name, func(t *testing.T) {
+				clock := fakeclock.New(time.Now())
+				l := &fakelegacy.Upstream{Ask: "elicitation/create"}
+				var call atomic.Value // the context of the call, which the bridge marks as its process exits
+				exit := func() { answer.MarkProxyAnswer(call.Load().(context.Context), answer.FailedExited) }
+				if !tc.parked {
+					l.Working = func() {
+						exit()
+						if tc.unanswered {
+							panic(http.ErrAbortHandler)
+						}
+					}
+				}
+				g, ev := legacyUpGatewayEvents(t, clock, bywardAnswers(l, func(_ http.ResponseWriter, r *http.Request, body []byte) bool {
+					if bytes.Contains(body, []byte(`"`+pk.k.call+`"`)) {
+						call.Store(r.Context())
+					}
+					return false
+				}), withParks(t, clock))
+				state := inputRequired(t, served(g, "tid:oid", pk.k.call, pk.call, elicits(`{}`)))
+				if failed := ev.recorded(&ev.failed); len(failed) != 0 {
+					t.Fatalf("Failed was told %q of a call that parked", failed)
+				}
+				if tc.parked {
+					exit()
+					l.Lock()
+					l.FailAck = http.StatusNotFound // the session ended with its process
+					l.Unlock()
+				}
+				out := served(g, "tid:oid", pk.k.call, resumeOf(pk.call, state, "1"), elicits(`{}`))
+				if b, _ := json.Marshal(out); strings.Contains(string(b), "temporarily unavailable") != (tc.parked || tc.unanswered) {
+					t.Errorf("answered %s; want the upstream unavailable only when nothing answered the call", b)
+				}
+				if failed := ev.recorded(&ev.failed); !slices.Equal(failed, []string{pk.k.Noun + " upstream_exited"}) {
+					t.Errorf("Failed was told %q, want the %s once, upstream_exited", failed, pk.k.Noun)
+				}
+			})
+		}
+	}
+}
+
+// A round that expires between the opening of its requestState and its spending is an expired one, at
+// the replica holding the call as at another (#1261).
+func TestARoundThatExpiresAsItIsSpentIsRefusedAsExpiredAtEitherReplica(t *testing.T) {
+	for _, relayed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("relayed %t", relayed), func(t *testing.T) {
+			clock := fakeclock.New(time.Now())
+			var step time.Duration // what the permission check takes
+			owner, g := replicas(t, clock, &fakelegacy.Upstream{Ask: "elicitation/create"}, memory.New(), func(c *Config) {
+				c.Permit = func(*http.Request, *Kind, string, string) (string, bool) { clock.Advance(step); return "r", true }
+			})
+			if !relayed {
+				g = owner
+			}
+			state := park(t, owner, "tid:oid")
+			clock.Advance(g.c.ParkFor - 2*time.Second)
+			step = 2 * time.Second
+			if reason := refusedState(served(g, "tid:oid", Tools.call, resumeParams(state, "1"), elicits(`{}`))); reason != StateExpired {
+				t.Errorf("refused as %q, want %s", reason, StateExpired)
+			}
+		})
+	}
+}
+
+// Only the call's own request says why the call failed: an acknowledgement sent on its way that byward
+// answered for the upstream (here the answer to a request of the upstream's) fails no call its
+// upstream then answers (#1261).
+func TestARequestSentDuringACallThatBywardAnswersFailsNoCall(t *testing.T) {
+	l := &fakelegacy.Upstream{Ask: "ping"}
+	var marked atomic.Int32
+	g, ev := legacyUpGatewayEvents(t, fakeclock.New(time.Now()), bywardAnswers(l, func(_ http.ResponseWriter, r *http.Request, body []byte) bool {
+		if !bytes.Contains(body, []byte(`"method"`)) || bytes.Contains(body, []byte(`"notifications/initialized"`)) {
+			marked.Add(1)
+			answer.MarkProxyAnswer(r.Context(), answer.FailedRefused)
+		}
+		return false
+	}))
+	if out := served(g, "tid:oid", Tools.call, `"name":"l_x"`); out["result"] == nil || marked.Load() < 2 {
+		t.Fatalf("answered %v with %d requests marked; want the call's result, and the initialized notification and the ping's answer marked", out, marked.Load())
+	}
+	if failed := ev.recorded(&ev.failed); len(failed) != 0 {
+		t.Errorf("Failed was told %q, want nothing", failed)
+	}
+}
+
+// A store that spends a round and then fails to say so leaves the call unavailable, and its round
+// spent: the same answer again is an expired requestState, and the upstream never gets it, so no call
+// runs twice (#1261).
+func TestACallWhoseRoundWasSpentBeforeTheStoreFailedIsNotResumedByARetry(t *testing.T) {
+	clock := fakeclock.New(time.Now())
+	l := &fakelegacy.Upstream{Ask: "elicitation/create"}
+	relay := &brokenRelay{Relay: memory.New()}
+	g, ev := legacyUpGatewayEvents(t, clock, l, withRelay(t, clock, legacyRing(t), relay))
+	state := park(t, g, "tid:oid")
+	relay.spend, relay.spent = errors.New("the connection broke after the commit"), true
+	resume := func() map[string]any {
+		return served(g, "tid:oid", Tools.call, resumeParams(state, "1"), elicits(`{}`))
+	}
+	unavailableIn(t, parkKinds[0], resume(), ev)
+	relay.spend = nil
+	if reason := refusedState(resume()); reason != StateExpired {
+		t.Errorf("the same answer again was refused as %q, want %s", reason, StateExpired)
+	}
+	if n := len(l.Answered()); n != 0 {
+		t.Errorf("the upstream got %d answers, want none", n)
+	}
+}
+
+// A call byward answers in its upstream's place is told to Failed with why, for each kind and in either era: with an
+// answer, which the client gets, or with a status byward cannot turn into one (a call over the relay's
+// copy) or nothing at all (0), when the client is told the upstream is unavailable (#1261).
+func TestACallBywardAnswersForItsUpstreamIsToldToFailedWithWhy(t *testing.T) {
+	const own = `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"byward's own"}}`
+	for _, modern := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusBadGateway, 0} {
+			for _, pk := range parkKinds {
+				t.Run(fmt.Sprintf("2026-07-28 %t/%s/%d", modern, pk.k.Noun, status), func(t *testing.T) {
+					var up http.Handler = &fakelegacy.Upstream{}
+					if modern {
+						up = &fakeUpstream{name: "l", tools: []string{"x"}, prompts: []string{"x"}, uris: []string{"file:///x"}, strictMeta: true}
+					}
+					g, ev := legacyUpGatewayEvents(t, fakeclock.New(time.Now()), bywardAnswers(up, func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+						var m struct {
+							ID     json.RawMessage
+							Method string
+						}
+						if _ = json.Unmarshal(body, &m); m.Method != pk.k.call {
+							return false
+						}
+						answer.MarkProxyAnswer(r.Context(), answer.FailedRefused)
+						if status == 0 {
+							panic(http.ErrAbortHandler)
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(status)
+						_, _ = fmt.Fprintf(w, own, m.ID)
+						return true
+					}))
+					out := served(g, "tid:oid", pk.k.call, pk.call)
+					if b, _ := json.Marshal(out); strings.Contains(string(b), "byward's own") != (status == http.StatusOK) || strings.Contains(string(b), "temporarily unavailable") != (status != http.StatusOK) {
+						t.Errorf("answered %s; want byward's answer, or without one that the upstream is unavailable", b)
+					}
+					if failed := ev.recorded(&ev.failed); !slices.Equal(failed, []string{pk.k.Noun + " upstream_refused"}) {
+						t.Errorf("Failed was told %q, want the %s, upstream_refused", failed, pk.k.Noun)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A call whose era probe or session's initialize byward answers in its upstream's place is only
+// unavailable: the reason is the call's own request's alone (#1261).
+func TestACallWhoseEraProbeOrInitializeBywardAnswersIsOnlyUnavailable(t *testing.T) {
+	for _, method := range []string{"server/discover", "initialize"} {
+		t.Run(method, func(t *testing.T) {
+			clock := fakeclock.New(time.Now())
+			var refusing atomic.Bool
+			var refused atomic.Int32
+			g, ev := legacyUpGatewayEvents(t, clock, bywardAnswers(&fakelegacy.Upstream{}, func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+				if !refusing.Load() || !bytes.Contains(body, []byte(`"`+method+`"`)) {
+					return false
+				}
+				refused.Add(1)
+				answer.MarkProxyAnswer(r.Context(), answer.FailedRefused)
+				w.WriteHeader(http.StatusBadGateway)
+				return true
+			}), withParks(t, clock), func(c *Config) { c.EraFor = time.Second })
+			served(g, "tid:oid", Tools.list, "")
+			clock.Advance(2 * time.Second) // the list is still fresh, so the call itself asks the era
+			refusing.Store(true)
+			out := served(g, "tid:oid", Tools.call, `"name":"l_x"`, elicits(`{}`)) // another session than the list's
+			if refused.Load() == 0 {
+				t.Fatalf("the call sent no %s", method)
+			}
+			unavailableIn(t, parkKinds[0], out, ev)
+		})
+	}
+}
+
+// failingCall writes an upstream's result as a JSON-RPC error.
+type failingCall struct{ http.ResponseWriter }
+
+func (f failingCall) Unwrap() http.ResponseWriter { return f.ResponseWriter }
+
+func (f failingCall) Flush() { _ = http.NewResponseController(f.ResponseWriter).Flush() }
+
+func (f failingCall) Write(b []byte) (int, error) {
+	_, err := f.ResponseWriter.Write(bytes.Replace(b, []byte(`"result":{`), []byte(`"error":{"code":-32603,"message":"the tool broke"},"was":{`), 1))
+	return len(b), err
+}
+
+// A parked call that ends in its upstream's error gives the client of the other replica that error,
+// and is no failure of byward's (#1261).
+func TestARelayedCallThatEndsInTheUpstreamsErrorGivesTheClientThatError(t *testing.T) {
+	l := &fakelegacy.Upstream{Ask: "elicitation/create"}
+	owner, g, ev := replicasEvents(t, fakeclock.New(time.Now()), bywardAnswers(l, func(w http.ResponseWriter, r *http.Request, body []byte) bool {
+		if !bytes.Contains(body, []byte(`"tools/call"`)) {
+			return false
+		}
+		l.ServeHTTP(failingCall{w}, r)
+		return true
+	}), memory.New())
+	out := served(g, "tid:oid", Tools.call, resumeParams(park(t, owner, "tid:oid"), "1"), elicits(`{}`))
+	if e, _ := out["error"].(map[string]any); e["message"] != "the tool broke" {
+		t.Errorf("answered %v, want the upstream's error", out)
+	}
+	if failed := ev.recorded(&ev.failed); len(failed) != 0 {
+		t.Errorf("Failed was told %q of the upstream's own answer", failed)
 	}
 }

@@ -16,7 +16,8 @@
   §6, resource URIs inside results); amended 2026-12-18 (#978: §3, the last build step); amended
   2026-12-27 (#1053: §14, a cap refusal's reason is `busy`); amended 2026-12-27 (#1122: §10, the
   core's listens to 2026-07-28 upstreams); amended 2026-12-28 (#1184: §15, a refused
-  `requestState` is audited as a failure)
+  `requestState` is audited as a failure); amended 2026-12-29 (#1252, #1261: §15, a call
+  that is answered unavailable, or by byward in its upstream's place, is audited as a failure)
 - Issue: #871 (direction); #907 (the §17 prototype)
 
 ## Context
@@ -804,6 +805,25 @@ decides something):
       keeps the method and name the body gives, and names no upstream: the call reached none. A relayed
       answer the holding replica took and gave no outcome for may have reached its upstream, so its
       record keeps the routing.
+    - _Amended 2026-12-29 (#1252):_ a call answered that its upstream is unavailable (§5) is audited as a
+      failure with reason `upstream_unavailable`, though its status is 200: the upstream failed it, or
+      was left out of the caller's list, or failed a parked call after its answer, at whichever replica
+      held it, or byward could not park the call, relay its answer, or open the outcome that came back,
+      as when its row in the store was damaged; the client gets the same answer then, no
+      longer `-32602` expired. The reason is `busy` when byward's own cap refused the call or that
+      list, as §14 has it for a list. The record keeps the upstream, the name and the permission rule.
+      A call whose client went away, or that the shutdown of the replica its client reached ended, is
+      no failure, as in direct mode. The shutdown of another replica that holds the call is one: the
+      waiting replica learns only that the call failed there.
+    - _Amended 2026-12-29 (#1261):_ a call byward answers in its upstream's place is audited as a failure
+      too, with ADR-0021 §3's reasons: `upstream_refused`, `upstream_timeout`, `upstream_exited` or
+      `downstream_token_refused`. Only the call's own request counts, never the list, the era probe, the
+      session's initialize or an acknowledgement sent on its way. A call too large for the relay's copy,
+      which the client is told is unavailable, keeps the reason. A parked call keeps
+      it at the replica holding it; the store relay carries none, since after a call parks only a stdio
+      process's exit gives one, and the store that relays serves no stdio upstream (ADR-0007 §4). A round the store fails to spend at the replica
+      holding the call is `upstream_unavailable`, answered so, and the call stays parked; before, it was
+      answered and audited as an expired `requestState`.
     - **Metrics:** an `upstream` label, bounded by the configuration, as ADR-0035 bounds `resource`.
     - **In-flight cap** (amended 2026-12-12, #917)**:** ADR-0018 §7's cap stays per upstream. Each
       upstream's handler in a gateway resource is wrapped with the same `admit` as a direct resource, its

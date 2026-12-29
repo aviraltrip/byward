@@ -143,6 +143,10 @@ type Config struct {
 	// why (a State* reason): the call reached no upstream, and is audited as request_state_<reason>
 	// (#1184).
 	StateRefused func(r *http.Request, k *Kind, reason string)
+	// Failed is told of a call of kind k answered that its upstream is unavailable, and why (a Failed*
+	// reason, #1252), or answered by byward in its upstream's place (an answer.Failed* reason, #1261):
+	// over HTTP 200, so the audit records the failure from here (§15 as amended).
+	Failed func(r *http.Request, k *Kind, reason string)
 	// Changes hands list changes to this replica's open streams; Events carries them to the other
 	// replicas, which Follow applies, and Replica is this replica's ID on them (§10). Nil Changes: no
 	// stream hears a change. Nil Events: one replica, as without authentication, where no store is.
@@ -520,22 +524,26 @@ func (g *Gateway) route(w http.ResponseWriter, req request, k *Kind) {
 		g.c.Routed(req.r, k, e.upstream, e.original, e.rule)
 	}
 	if !e.live { // availability after the hit (§5 as amended)
-		writeJSON(w, http.StatusOK, unavailable(req.id, k, e.upstream))
+		g.fail(w, req, k, e.upstream, failedReason(e.busy))
 		return
 	}
 	params := maps.Clone(req.params)
 	params[k.key()], _ = json.Marshal(e.original)
 	req.unbounded() // the call, and a park on its answer, run as long as the upstream takes
-	res, err := g.upstream(e.upstream).send(req, k.call, params, e.original, g.c.MaxCallBytes)
+	ctx, busy := answer.WatchBusy(req.r.Context())
+	sub := req
+	sub.r = req.r.WithContext(ctx)
+	res, err := g.upstream(e.upstream).send(sub, k.call, params, e.original, g.c.MaxCallBytes)
 	if err != nil {
 		g.c.Log.WarnContext(req.r.Context(), "gateway upstream unavailable", "upstream", e.upstream, "error", err)
-		writeJSON(w, http.StatusOK, unavailable(req.id, k, e.upstream))
+		g.fail(w, req, k, e.upstream, cmp.Or(res.failed, failedReason(busy())))
 		return
 	}
 	if res.asked != nil {
 		g.park(w, req, k, e, name, res.asked, res.ask)
 		return
 	}
+	g.failed(req, k, res.failed)
 	writeJSON(w, http.StatusOK, g.prefixLinks(req, k, e.upstream, res).withID(req.id))
 }
 
@@ -554,6 +562,33 @@ func unknown(id json.RawMessage, k *Kind, name string) []byte {
 // prompt or resource, a JSON-RPC internal error naming the upstream.
 func unavailable(id json.RawMessage, k *Kind, upstream string) []byte {
 	return answer.JSONRPC(k.call, id, "The upstream "+upstream+" is temporarily unavailable; try again later.", nil)
+}
+
+// Why a call is answered unavailable: a closed set, for the audit's reason (§15 as amended, #1252).
+const (
+	FailedUnavailable = "upstream_unavailable" // its upstream failed it or was left out of the caller's list, or byward could not park it or relay its answer
+	FailedBusy        = "busy"                 // byward's own cap refused it, or that list, before the upstream (OmittedBusy)
+)
+
+// failedReason is the Failed* reason of a call, busy when byward's own cap refused it.
+func failedReason(busy bool) string {
+	if busy {
+		return FailedBusy
+	}
+	return FailedUnavailable
+}
+
+// fail answers req, a call of k, that upstream is unavailable, and tells Failed why.
+func (g *Gateway) fail(w http.ResponseWriter, req request, k *Kind, upstream, reason string) {
+	g.failed(req, k, reason)
+	writeJSON(w, http.StatusOK, unavailable(req.id, k, upstream))
+}
+
+// failed tells Failed why req, a call of k, failed; nothing for one that did not.
+func (g *Gateway) failed(req request, k *Kind, reason string) {
+	if g.c.Failed != nil && reason != "" {
+		g.c.Failed(req.r, k, reason)
+	}
 }
 
 // serves reports whether upstream serves r's caller (Config.Serves).

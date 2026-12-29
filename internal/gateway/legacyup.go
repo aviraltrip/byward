@@ -266,8 +266,7 @@ func (st *upstreamState) send(c conn, req request, method string, params map[str
 			return response{}, err
 		}
 		if s != nil {
-			res, gone, err := st.call(c, req, s, method, params, limit)
-			st.release(s)
+			res, gone, err := st.callIn(c, req, s, method, params, limit)
 			if !gone {
 				return res, err
 			}
@@ -281,12 +280,7 @@ func (st *upstreamState) send(c conn, req request, method string, params map[str
 		if err != nil {
 			return response{}, err
 		}
-		res, gone, err := st.call(c, req, s, method, params, limit)
-		if res.asked != nil { // parked: the session is in use until the call ends (exchange.close)
-			res.asked.held = true
-			return res, nil
-		}
-		st.release(s)
+		res, gone, err := st.callIn(c, req, s, method, params, limit)
 		if !gone {
 			return res, err
 		}
@@ -297,11 +291,25 @@ func (st *upstreamState) send(c conn, req request, method string, params map[str
 	}
 }
 
-// session is req's caller's open session, opened when there is none. Sessions idle past idleFor
+// callIn is call in s, which session or adopt counted in use. It is released once the call is over,
+// after a panic too: a session left in use is never expired nor evicted. A call that parked keeps it
+// in use until it ends (exchange.close).
+func (st *upstreamState) callIn(c conn, req request, s *legacySession, method string, params map[string]json.RawMessage, limit int64) (res response, gone bool, err error) {
+	defer func() {
+		if res.asked != nil {
+			res.asked.held = true
+			return
+		}
+		st.release(s)
+	}()
+	return st.call(c, req, s, method, params, limit)
+}
+
+// session is req's caller's open session, opened when there is none, and counted in use. Sessions idle past idleFor
 // are closed first, and the least recently used one when the cap is reached. A caller has at most two:
 // one that declared elicitation, for requests whose client answers one, and one that did not, so a
 // client that cannot answer is never asked (Q1 of #976).
-func (st *upstreamState) session(c conn, req request) (*legacySession, error) {
+func (st *upstreamState) session(c conn, req request) (opened *legacySession, err error) {
 	st.mu.Lock()
 	if st.shut { // Close would never end it
 		st.mu.Unlock()
@@ -325,11 +333,15 @@ func (st *upstreamState) session(c conn, req request) (*legacySession, error) {
 	s.inUse++
 	s.usedBy(req)
 	st.mu.Unlock()
+	defer func() {
+		if opened == nil { // it failed, or panicked
+			st.release(s)
+		}
+	}()
 	st.closeLater(ended)
 	select { // another request of the caller's may be opening it, and the upstream not answering
 	case s.opening <- struct{}{}:
 	case <-req.r.Context().Done():
-		st.release(s)
 		return nil, context.Cause(req.r.Context())
 	}
 	defer func() { <-s.opening }()
@@ -338,11 +350,9 @@ func (st *upstreamState) session(c conn, req request) (*legacySession, error) {
 		shut := st.shut
 		st.mu.Unlock()
 		if shut { // Close found it unopened, and sends it no DELETE
-			st.release(s)
 			return nil, errShut
 		}
 		if err := st.initialize(c, req, s, nil); err != nil {
-			st.release(s)
 			return nil, err
 		}
 	}
@@ -650,7 +660,11 @@ func (st *upstreamState) call(c conn, req request, s *legacySession, method stri
 		res, err = x.finish(event{err: fmt.Errorf("it answered HTTP %d", x.sw.status)})
 		return res, false, err
 	}
-	go x.read(mayPark)
+	go func() {
+		if err := contain(x.ctx, c.log, c.u.Name, func() { x.read(mayPark) }); err != nil {
+			x.events <- event{err: err} // read ended without its answer, so there is room
+		}
+	}()
 	ev := x.next()
 	if ev.ask != nil {
 		return response{asked: x, ask: ev.ask}, false, nil
@@ -676,7 +690,7 @@ type exchange struct {
 	cancel  context.CancelFunc                      //
 	client  context.Context                         // the request bound to it now
 	unbind  func() bool                             // unbinds the request: the call is parked
-	held    bool                                    // the session is held for it (send): freed when it ends
+	held    bool                                    // the session is held for it (callIn): freed when it ends
 	sw      *stream
 	limit   int64
 	failure func() string // why byward answered it in the upstream's place (answer.WatchFailure)
@@ -818,6 +832,7 @@ func (x *exchange) close(err error) {
 		x.st.cancelLater(x.c, x.client, x.s, x.id)
 	}
 	if x.held {
+		x.held = false // released once, though a call that panicked while ending is ended again (proceed)
 		x.st.release(x.s)
 	}
 }
@@ -961,10 +976,10 @@ func (st *upstreamState) later(f func()) {
 	st.mu.Lock()
 	if st.shut {
 		st.mu.Unlock()
-		f()
+		_ = contain(st.lifetime, st.c.log, st.c.u.Name, f)
 		return
 	}
-	st.closing.Go(f)
+	st.closing.Go(func() { _ = contain(st.lifetime, st.c.log, st.c.u.Name, f) })
 	st.mu.Unlock()
 }
 
@@ -990,7 +1005,7 @@ func (st *upstreamState) close(ctx context.Context) {
 			}
 			defer func() { <-s.opening }()
 			if s.open {
-				st.end(st.c, ctx, s)
+				_ = contain(ctx, st.c.log, st.c.u.Name, func() { st.end(st.c, ctx, s) }) // the other sessions are still ended
 			}
 		})
 	}
@@ -1005,19 +1020,21 @@ func (st *upstreamState) close(ctx context.Context) {
 // ctx's error when ctx ends first.
 func (g *Gateway) Close(ctx context.Context) error {
 	done := make(chan struct{})
-	go func() {
+	go func() { // contained: a panic would end the process while other resources, their stdio processes among them, still shut down
 		defer close(done)
-		if g.relayed.stop != nil {
-			g.relayed.stop() // no answer is taken any more, and a call resumed from one is cancelled
-		}
-		g.closeParks() // each parked call is cancelled at its upstream before the sessions end
-		var wg sync.WaitGroup
-		for _, st := range g.states {
-			wg.Go(func() { st.close(ctx) })
-		}
-		wg.Go(g.stopRetries)
-		wg.Go(g.relayed.wg.Wait)
-		wg.Wait()
+		_ = contain(ctx, g.c.Log, "", func() {
+			if g.relayed.stop != nil {
+				g.relayed.stop() // no answer is taken any more, and a call resumed from one is cancelled
+			}
+			g.closeParks() // each parked call is cancelled at its upstream before the sessions end
+			var wg sync.WaitGroup
+			for name, st := range g.states {
+				wg.Go(func() { _ = contain(ctx, g.c.Log, name, func() { st.close(ctx) }) })
+			}
+			wg.Go(func() { _ = contain(ctx, g.c.Log, "", g.stopRetries) })
+			wg.Go(func() { _ = contain(ctx, g.c.Log, "", g.relayed.wg.Wait) })
+			wg.Wait()
+		})
 	}()
 	select {
 	case <-done:

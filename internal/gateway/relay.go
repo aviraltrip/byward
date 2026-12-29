@@ -244,7 +244,8 @@ func (g *Gateway) awaitOutcome(ctx context.Context, c stateClaims) ([]byte, erro
 // pickUp takes the answers relayed to this replica's parked calls until the gateway's lifetime
 // ends: at each wakeup, and every RelayPoll.
 func (g *Gateway) pickUp() {
-	ctx := g.relayed.ctx
+	ctx, cancel := context.WithCancel(g.relayed.ctx)
+	defer cancel() // after a panic too: the pick-up that follows asks for wakeups of its own
 	wake := g.c.Relay.Wakeups(ctx, g.replica)
 	tick := time.NewTicker(g.c.RelayPoll)
 	defer tick.Stop()
@@ -277,7 +278,7 @@ func (g *Gateway) takeAnswers(ctx context.Context, failing *logging.Failing) {
 		}
 		failing.Recovered()
 		for _, a := range as {
-			g.relayed.wg.Go(func() { g.resumeRelayed(a) })
+			g.relayed.wg.Go(func() { _ = contain(ctx, g.c.Log, "", func() { g.resumeRelayed(a) }) })
 		}
 		if len(as) < relayBatch {
 			return
@@ -318,7 +319,8 @@ func (g *Gateway) resumeRelayed(a store.RelayAnswer) {
 	// The waiting replica prefixes links. No other reason than unavailable goes back: past its park, only
 	// a stdio upstream's call has one, and only a store shared by replicas relays, which serves no stdio
 	// upstream (ADR-0007 §4).
-	out, _ := g.proceed(cctx, p.x.r, p, ra.Result, nil, nil)
+	var out []byte
+	_ = contain(ctx, g.c.Log, p.upstream, func() { out, _ = g.proceed(cctx, p.x.r, p, ra.Result, nil, nil) }) // proceed ends p when it panics
 	if out == nil {
 		out = unavailable(nil, p.k, p.upstream) // which that replica reads as the call's failure (relayAnswer)
 	}

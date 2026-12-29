@@ -99,15 +99,11 @@ func (g *Gateway) stale(k *Kind, u string, l *upstreamList) bool {
 // never audits or counts an omission: no client was served the list.
 func (g *Gateway) retry(k *Kind, u Upstream, p *retrying) {
 	key := retryKey{u.Name, k}
-	wait := g.c.RetryFirst
+	wait := newBackoff(g.c.RetryFirst, g.c.RetryMax)
 	for {
-		t := time.NewTimer(wait)
-		select {
-		case <-g.c.Lifetime.Done():
-			t.Stop()
+		if !pause(g.c.Lifetime, wait.failed()) {
 			g.drop(key, p)
 			return
-		case <-t.C:
 		}
 		req, ok := g.retryFor(key, p)
 		if !ok {
@@ -135,7 +131,6 @@ func (g *Gateway) retry(k *Kind, u Upstream, p *retrying) {
 			reason = le.reason
 		}
 		g.c.Log.Info("a background retry of a left-out upstream's list failed", "upstream", u.Name, "method", k.list, "reason", reason, "error", err.Error())
-		wait = min(2*wait, g.c.RetryMax)
 	}
 }
 
@@ -157,8 +152,8 @@ func (g *Gateway) recovered(retried, upstream string, k *Kind) {
 }
 
 // ended reports whether byward no longer acts for id at now: its token has expired, or revoked says
-// it is revoked. A retry (retryFor), a GET listener (listenable) and a client's stream or listen
-// (streamChanges) each end on it.
+// it is revoked. A retry (retryFor), a GET listener (listenable), a client's stream or listen
+// (streamChanges) and an upstream listen (acting, listenOnce) each end on it.
 func ended(id resource.Identity, now time.Time, revoked func(resource.Identity) bool) bool {
 	return !id.ExpiresAt.IsZero() && !now.Before(id.ExpiresAt) || revoked != nil && revoked(id)
 }

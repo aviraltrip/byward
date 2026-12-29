@@ -14,8 +14,9 @@
   where tool groups place a tool, the instructions, the name-length warning); amended 2026-12-18
   (#971, after #970: §14, no GET listener in a stdio upstream's session); amended 2026-12-18 (#1011:
   §6, resource URIs inside results); amended 2026-12-18 (#978: §3, the last build step); amended
-  2026-12-27 (#1053: §14, a cap refusal's reason is `busy`); amended 2026-12-28 (#1184: §15, a
-  refused `requestState` is audited as a failure)
+  2026-12-27 (#1053: §14, a cap refusal's reason is `busy`); amended 2026-12-27 (#1122: §10, the
+  core's listens to 2026-07-28 upstreams); amended 2026-12-28 (#1184: §15, a refused
+  `requestState` is audited as a failure)
 - Issue: #871 (direction); #907 (the §17 prototype)
 
 ## Context
@@ -609,6 +610,34 @@ decides something):
         resource (finding P2, phase 2).
       - A modern client hears `list_changed` through `subscriptions/listen`, which the prototype does
         not serve. (Status: served since #979.)
+      - _Amended 2026-12-27 (#1122):_ **the core holds a `subscriptions/listen` to each modern HTTP
+        upstream per caller with a client stream open on the replica,** a legacy client's GET stream
+        or a modern client's listen, to hear that upstream's `list_changed` as a legacy session's GET
+        listener hears a legacy one's. One per caller and upstream, however many streams the caller
+        opens, so a caller holds no more upstream listens than client streams; started by the first
+        stream and stopped with the last or at shutdown. Each listen carries a token of the caller's
+        streams there that byward still acts for, asked before each listen, keeps it when that stream
+        closes while another is open, and ends at the keep-alive after that token expires or is
+        revoked; while there is none, none is open, and it is asked again after the backoff, or
+        once a stream joins. It is the caller's request, with byward's own `_meta` and every list
+        kind, and counts against the upstream's stream cap (§15). One that ends or fails is opened
+        again after the retries' backoff (§5). A token whose request byward answers itself, as
+        when it can get no downstream token, is passed over for the longest of those waits: each
+        try would be a token exchange and an audit record no client asked for. An upstream that
+        refuses it (`404`, `405`, `-32601`) is not asked again for that caller within the era
+        verdict's time, and then is, while its streams are open. The refusal is the caller's
+        alone: an upstream may answer one user `404` and serve another. Both waits end with the
+        caller's last stream: its next one is asked for at once. One held for 2025-11-25 is asked
+        again once that verdict is stale. The listen carries none of the query of the client's
+        stream; nothing is announced for a change made while no listen was open. A stdio upstream
+        gets none (§14 as amended). What it hears is announced as a legacy
+        upstream's change is: the replica drops the caller's list, tells its own streams and publishes
+        the event. Each replica with a stream of the caller holds its own listen, so a stream may be
+        told of one change twice, once by its replica and once through the store: a `list_changed` is
+        a hint to list again, so a second one costs a list. _Rejected:_ one listen per upstream for
+        every caller (an upstream's list is per caller, §20, and the listen carries the caller's
+        identity); a listen per client stream (an upstream's stream slots would follow the clients'
+        count).
       - **The events cursor** (the structure review at acceptance): events are read so that one
         committed out of order is not missed (§17's requirements, P5-7), and a replica whose events
         went back (its cursor above the newest event's number, or a number it read now holding

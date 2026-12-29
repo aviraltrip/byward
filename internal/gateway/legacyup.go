@@ -89,7 +89,13 @@ type upstreamState struct {
 	refused              func(r *http.Request, method, reason string) // Config.AskRefused, for this upstream
 	shut                 bool                                         // Close began: no session opens, and what is sent later goes at once
 	closing              sync.WaitGroup                               // what is sent later: DELETEs of sessions that expired or were evicted, cancellations
-	listeners            sync.WaitGroup                               // the sessions' GET listeners, each stopped when its session ends
+	listeners            sync.WaitGroup                               // the sessions' GET listeners, each stopped when its session ends, and the upstream listens
+	// Of a 2026-07-28 upstream's listens (upstreamlisten.go): each caller's, by caller; detach drops
+	// from a listen's context what belongs to the stream that started it (Config.Detach); keepAlive is
+	// how often an open one asks the deny list.
+	listens   map[string]*upstreamListen
+	detach    func(context.Context) context.Context
+	keepAlive time.Duration
 }
 
 // legacySession is one caller's session with a 2025-11-25 upstream.
@@ -200,7 +206,7 @@ var gatewayInfo = json.RawMessage(`{"name":"byward-gateway","version":"1"}`)
 // probeMeta is the _meta of the probe: byward's own, never the caller's, which an upstream may refuse
 // and so be taken for 2025-11-25 for every caller (#1168). It is the _meta modernParams gives a
 // 2025-11-25 caller's requests, with gatewayInfo; the stdio bridge's probe (stdio.probeRequest) sends
-// the same keys.
+// the same keys. An upstream listen sends it too (upstreamListenParams).
 var probeMeta = modernParams(nil, sessionState{Info: gatewayInfo})["_meta"]
 
 // probe sends a Version server/discover, with probeMeta. A result that lists Version is a modern upstream. A
@@ -622,17 +628,14 @@ func (st *upstreamState) call(c conn, req request, s *legacySession, method stri
 		return response{}, false, err
 	}
 	x := &exchange{st: st, c: c, s: s, id: id, caller: req.caller, r: req.r, ctx: ctx, cancel: cancel, client: req.r.Context(), unbind: func() bool { return false },
-		sw: newStream(limit), limit: limit, handled: make(chan struct{}), events: make(chan event, 2), resume: make(chan struct{}, 1)}
+		limit: limit, events: make(chan event, 2), resume: make(chan struct{}, 1)}
 	if mayPark {
 		x.unbind = context.AfterFunc(req.r.Context(), cancel)
 	}
 	if s.adopted {
 		x.relay = req.relay
 	}
-	go func() {
-		defer close(x.handled)
-		x.sw.end(c.serve(x.sw, sub))
-	}()
+	x.sw, x.handled = c.streamed(sub, limit)
 	<-x.sw.ready
 	switch {
 	case x.sw.status == http.StatusNotFound && s.id != "":
@@ -968,6 +971,9 @@ func (st *upstreamState) close(ctx context.Context) {
 	st.shut = true
 	ended := slices.Collect(maps.Values(st.sessions))
 	clear(st.sessions)
+	for caller, l := range st.listens {
+		st.endListen(caller, l)
+	}
 	st.mu.Unlock()
 	st.closing.Wait()
 	var wg sync.WaitGroup
@@ -1116,6 +1122,19 @@ type stream struct {
 	pw        *io.PipeWriter
 	limit, n  int64
 	over      atomic.Bool
+}
+
+// streamed runs c's handler for sub on a goroutine of its own, into a new stream of at most limit
+// bytes, and returns the stream and a channel closed once the handler has returned. The caller reads
+// it from <-sw.ready on, and ends it with sw.abandon, then sub's cancellation, then <-done: a call
+// (call), a session's GET (hear) and an upstream listen (listenOnce).
+func (c conn) streamed(sub *http.Request, limit int64) (sw *stream, done chan struct{}) {
+	sw, done = newStream(limit), make(chan struct{})
+	go func() {
+		defer close(done)
+		sw.end(c.serve(sw, sub))
+	}()
+	return sw, done
 }
 
 func newStream(limit int64) *stream {

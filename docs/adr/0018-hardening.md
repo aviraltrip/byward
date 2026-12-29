@@ -322,3 +322,18 @@ Clients (runtime, 2026-11-06): Node `fetch` and MCP Inspector CLI 2.14.0 (TypeSc
   - A user the gate refuses, or another user, still loses the grant, whether or not the client is there.
   - _Amended 2026-12-29 (#1247):_ when the IdP's tokens can't be checked yet, or the gate can't decide,
     byward keeps only the IdP's new refresh token (ADR-0006 §6).
+
+## Amendment 2026-12-29 (upstream origin-scoped response headers, #1203)
+
+- **§6 reverse proxy, outbound:** an upstream's `NEL`, `Report-To` and `Reporting-Endpoints` are
+  dropped. They can install reporting behavior for byward's origin, including directing browser
+  reports to an endpoint chosen by the upstream. `Origin-Agent-Cluster`, `Permissions-Policy` and
+  `Accept-CH` are dropped for the same origin boundary: an upstream cannot choose browser policy or
+  client hints for byward's origin. `Critical-CH` is dropped with `Accept-CH`, since it can trigger a
+  retry based on requested client hints. `Alt-Svc` is dropped because RFC 7838 §§2–3 lets an origin
+  advertise cached, origin-authoritative alternative routing. byward does not set these policies
+  itself. Cache directives remain a separate group, as do `Strict-Transport-Security` and
+  `Clear-Site-Data`.
+- The relay drops these headers on successful, failed and streamed answers; the wired gateway test
+  pins the client-facing answer too. The body, status, content type and unrelated response headers
+  remain relayed as before.

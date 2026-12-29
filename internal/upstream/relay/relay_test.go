@@ -301,52 +301,79 @@ func sendWithTrailer(t *testing.T, srv *httptest.Server, name, body string) int 
 // upstream's Expires, Pragma, CDN-Cache-Control (RFC 9213) and Surrogate-Control are dropped too: a
 // cache that reads one of them could otherwise store the answer. Nor does its Clear-Site-Data
 // (#1175): from byward's origin it would clear byward's own cookies, which an upstream may neither
-// set nor clear (invariant 16). Built like TestAnUpstreamsStrictTransportSecurityNeverReachesTheClient.
-func TestAnUpstreamsCacheHeadersAndClearSiteDataNeverReachTheClient(t *testing.T) {
-	upstreams := map[string]string{"Cache-Control": "public, max-age=600", "Expires": "Thu, 01 Dec 2099 16:00:00 GMT",
-		"Pragma": "cache", "CDN-Cache-Control": "max-age=600", "Surrogate-Control": "max-age=600", "Clear-Site-Data": `"cookies", "storage"`}
-	for _, tc := range []struct {
-		name        string
-		status      int
-		contentType string
+// set nor clear. Reporting headers can send details from later requests to an upstream-selected
+// endpoint; the browser-policy, client-hint and alternative-service headers also act beyond one
+// answer, at byward's origin (#1203).
+func TestAnUpstreamsCacheAndOriginScopedHeadersNeverReachTheClient(t *testing.T) {
+	for _, header := range []struct {
+		name  string
+		value string
 	}{
-		{"a success", http.StatusOK, "application/json"},
-		{"a failure", http.StatusInternalServerError, "application/json"},
-		{"a stream", http.StatusOK, "text/event-stream"},
+		{"NEL", `{"report_to":"network-errors","max_age":31536000}`},
+		{"Report-To", `{"group":"network-errors","max_age":31536000,"endpoints":[{"url":"https://collector.example/reports"}]}`},
+		{"Reporting-Endpoints", `default="https://collector.example/reports"`},
+		{"Origin-Agent-Cluster", "?1"},
+		{"Permissions-Policy", "camera=(), geolocation=()"},
+		{"Accept-CH", "Sec-CH-UA, Sec-CH-UA-Platform"},
+		{"Critical-CH", "Sec-CH-UA-Platform"},
+		{"Alt-Svc", `h2="alt.example:8443"; ma=3600`},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			up := fakeupstream.New()
-			t.Cleanup(up.Close)
-			up.Handler = func(w http.ResponseWriter, _ *http.Request) {
-				for k, v := range upstreams {
-					w.Header().Set(k, v)
-				}
-				w.Header().Set("Content-Type", tc.contentType)
-				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, "{}")
-			}
-			relay := relayTo(t, up, "/mcp")
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Cache-Control", "no-store")
-				relay.ServeHTTP(w, r)
-			}))
-			t.Cleanup(srv.Close)
-			res, err := srv.Client().Post(srv.URL+"/mcp", "application/json", strings.NewReader(`{}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = io.ReadAll(res.Body)
-			_ = res.Body.Close()
-			if res.StatusCode != tc.status || res.Header.Get("Content-Type") != tc.contentType {
-				t.Fatalf("status %d, Content-Type %q; want the upstream's %d and %q", res.StatusCode, res.Header.Get("Content-Type"), tc.status, tc.contentType)
-			}
-			if got := res.Header.Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
-				t.Fatalf("Cache-Control %q; want the proxy's no-store only", got)
-			}
-			for k := range upstreams {
-				if k != "Cache-Control" && res.Header.Get(k) != "" {
-					t.Fatalf("the upstream's %s %q reached the client", k, res.Header.Get(k))
-				}
+		t.Run(header.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				status      int
+				contentType string
+			}{
+				{"a success", http.StatusOK, "application/json"},
+				{"a failure", http.StatusInternalServerError, "application/json"},
+				{"a stream", http.StatusOK, "text/event-stream"},
+				{"an upstream refusal", http.StatusForbidden, "application/json"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					up := fakeupstream.New()
+					t.Cleanup(up.Close)
+					up.Handler = func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Cache-Control", "public, max-age=600")
+						w.Header().Set("Expires", "Thu, 01 Dec 2099 16:00:00 GMT")
+						w.Header().Set("Pragma", "cache")
+						w.Header().Set("CDN-Cache-Control", "max-age=600")
+						w.Header().Set("Surrogate-Control", "max-age=600")
+						w.Header().Set("Clear-Site-Data", `"cookies", "storage"`)
+						w.Header().Set(header.name, header.value)
+						w.Header().Set("Content-Type", tc.contentType)
+						w.WriteHeader(tc.status)
+						_, _ = io.WriteString(w, "{}")
+					}
+					relay := relayTo(t, up, "/mcp")
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Cache-Control", "no-store")
+						relay.ServeHTTP(w, r)
+					}))
+					t.Cleanup(srv.Close)
+					body := `{}`
+					wantStatus := tc.status
+					if tc.status == http.StatusForbidden {
+						body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}}`
+						wantStatus = http.StatusOK
+					}
+					res, err := srv.Client().Post(srv.URL+"/mcp", "application/json", strings.NewReader(body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, _ = io.ReadAll(res.Body)
+					_ = res.Body.Close()
+					if res.StatusCode != wantStatus || res.Header.Get("Content-Type") != tc.contentType {
+						t.Fatalf("status %d, Content-Type %q; want %d and %q", res.StatusCode, res.Header.Get("Content-Type"), wantStatus, tc.contentType)
+					}
+					if got := res.Header.Values("Cache-Control"); !slices.Equal(got, []string{"no-store"}) {
+						t.Fatalf("Cache-Control %q; want the proxy's no-store only", got)
+					}
+					for _, name := range []string{"Expires", "Pragma", "CDN-Cache-Control", "Surrogate-Control", "Clear-Site-Data", header.name} {
+						if got := res.Header.Get(name); got != "" {
+							t.Fatalf("the upstream's %s %q reached the client", name, got)
+						}
+					}
+				})
 			}
 		})
 	}

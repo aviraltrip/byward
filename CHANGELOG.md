@@ -165,6 +165,7 @@ What changed in each byward release, for the operators who run it. The format fo
 
 ### Security
 
+- **An HTTP upstream cannot configure reporting, browser policy or alternative routing for byward's origin** ([#1282](https://github.com/byward-dev/byward/pull/1282), [#1203](https://github.com/byward-dev/byward/issues/1203)). The relay drops upstream `NEL`, `Report-To`, `Reporting-Endpoints`, `Origin-Agent-Cluster`, `Permissions-Policy`, `Accept-CH`, `Critical-CH` and `Alt-Svc` response headers.
 - **The stdio token socket no longer takes a reused process ID for one of the asker's ancestors** ([#1176](https://github.com/byward-dev/byward/issues/1176)).
   With On-Behalf-Of, byward gives an upstream's token only to that upstream's process and its descendants.
   It pinned the process that asks, but not the processes between it and the upstream's: if one of those

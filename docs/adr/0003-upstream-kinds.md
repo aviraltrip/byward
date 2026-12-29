@@ -539,10 +539,39 @@ call, whose stream is not read meanwhile (ADR-0036 §3), asked its user the othe
 
 The upstream's request now goes to the oldest client request without an unanswered question, and to
 the oldest when each has one. The bridge learns this from its own traffic: the questions it routes and
-the answers the client posts. A `ping` is routed the same way but is no question, since the client
-answers it without its user. A question that the upstream cancels stays counted, because a gateway's parked
-call goes on waiting for its client: a question under the wrong call can be answered, a hanging one can't.
+the answers the client posts. In direct mode a `ping` is routed the same way (next amendment) but is no
+question, since the client answers it without its user. A question that the upstream cancels stays
+counted, because a gateway's parked call goes on waiting for its client: a question under the wrong call
+can be answered, a hanging one can't.
 
 - **Refuse or queue a second call that could ask** — rejected: byward can't know that a call will ask,
   so it would serialize every call of a user whose first call waits, for up to 10 minutes.
 - **Known gaps only** — rejected: the second call never worked.
+
+## Amendment 2026-12-29 (who answers a ping, #1272)
+
+A 2025-11-25 upstream may `ping` its client, and one with keepalive on may exit when no answer comes
+(the go-sdk does, at the first miss by default). byward passed each ping to a client stream. In a gateway
+resource nobody reads the stream of a parked call, so the ping went unanswered; with no stream open, in
+either mode, byward answered it with an error. Either way such an upstream exited.
+
+| Mode | A client stream can take the ping | None can |
+|---|---|---|
+| direct | the client answers | byward answers |
+| gateway | byward answers | byward answers |
+
+On stdio byward is the process's client: a ping asks whether it still reads and writes, and it does.
+Direct mode stays transparent wherever a client can answer.
+
+A ping, and byward's answer to it, are no traffic: they reset neither the idle timeout (§5) nor the quiet
+time after which a full cap may stop a process held by streams alone. Otherwise a server with keepalive on
+would never idle out. A client's answer to a ping is a message to the process, and counts.
+
+A ping byward answers still ends the wait of `BYWARD_STDIO_REQUEST_TIMEOUT` for the call it would have gone
+to, as its first message (ADR-0018 §7). Otherwise a gateway's call that works in silence past the timeout,
+which used to succeed on such a server, would fail. That is one call: the oldest without an open question.
+Of two silent calls the second is still timed out, as before.
+
+- **The gateway keeps reading a waiting call's stream and answers pings only** — rejected: more state per
+  waiting call, and it leaves the ping with nothing in flight.
+- **byward answers every ping in direct mode too** — rejected: the client would no longer see them.

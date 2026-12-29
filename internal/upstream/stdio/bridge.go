@@ -31,7 +31,7 @@ const headerProtocolVersion = "MCP-Protocol-Version"
 
 const (
 	// streamBuffer is how many upstream messages wait for one slow HTTP stream; past it a
-	// notification is dropped and a request is answered with an error.
+	// notification is dropped and a request is answered by byward (undeliverable).
 	streamBuffer = 64
 	// maxOpenQuestions is how many unanswered questions of the upstream's one request keeps by id
 	// (stream.asked), so an upstream that floods them does not grow byward.
@@ -56,6 +56,10 @@ type BridgeConfig struct {
 	// RequestTimeout bounds the wait for the upstream's first answer to a request
 	// (stdio-request-timeout); 0 never times one.
 	RequestTimeout time.Duration
+	// AnswerPings has the bridge answer every ping of the upstream's itself, for a gateway resource,
+	// whose core reads no stream of a parked call (#1272). Without it, a ping goes to
+	// the client, and the bridge answers only one that no stream can take.
+	AnswerPings bool
 }
 
 // Bridge serves a stdio upstream as an MCP Streamable HTTP endpoint for the legacy era (2025-11-25):
@@ -263,7 +267,7 @@ func (b *Bridge) start(w http.ResponseWriter, r *http.Request, id Identity) (*se
 		b.startFailed(w, r, id, err)
 		return nil, nil
 	}
-	s := &session{key: key, p: p, log: b.c.Log.With("process", p.PID(), "user_key", id.Subject), byID: map[string]*stream{}, byToken: map[string]*stream{}, timeout: b.c.RequestTimeout}
+	s := &session{key: key, p: p, log: b.c.Log.With("process", p.PID(), "user_key", id.Subject), byID: map[string]*stream{}, byToken: map[string]*stream{}, timeout: b.c.RequestTimeout, answerPings: b.c.AnswerPings}
 	b.mu.Lock()
 	b.sessions[key] = s
 	b.mu.Unlock()
@@ -351,10 +355,11 @@ func (s *session) recordVersion(result json.RawMessage) {
 
 // session is one MCP session: its process and the HTTP streams its messages go out on.
 type session struct {
-	key     string
-	p       *Process
-	log     *slog.Logger
-	timeout time.Duration // the request timeout: how long a request waits for its first answer
+	key         string
+	p           *Process
+	log         *slog.Logger
+	timeout     time.Duration // the request timeout: how long a request waits for its first answer
+	answerPings bool          // BridgeConfig.AnswerPings
 
 	mu        sync.Mutex
 	posts     []*stream          // in-flight requests' streams, oldest first
@@ -372,6 +377,7 @@ type stream struct {
 	token string          // the request's progress token (progressKey); "" when it sent none
 	out   chan []byte     // messages to write
 	final chan []byte     // the request's response; nil for the GET stream
+	heard chan struct{}   // the upstream pinged, and the bridge answered (session.heard); nil for the GET stream
 	done  chan struct{}   // closed when the stream must end: the session ended or a newer GET replaced it
 	once  sync.Once
 
@@ -388,6 +394,7 @@ func newStream(id json.RawMessage) *stream {
 	st := &stream{id: id, out: make(chan []byte, streamBuffer), done: make(chan struct{})}
 	if id != nil {
 		st.final = make(chan []byte, 1)
+		st.heard = make(chan struct{}, 1)
 	}
 	return st
 }
@@ -420,8 +427,9 @@ const requestEnded = "request_ended"
 // transports, Session Management: the ID goes on the response carrying the InitializeResult), and
 // never a 404 the client would read as a legacy HTTP+SSE server (backwards compatibility). If the
 // upstream sent other messages first, the stream has already started with the ID; it is not held
-// back, since an upstream may wait for a ping to be answered. Either way, an initialize that ends
-// without a result stops the process, so the ID leads nowhere: the client gets 404 and starts again.
+// back, since in direct mode an upstream may wait for its client to answer a ping. Either way, an
+// initialize that ends without a result stops the process, so the ID leads nowhere: the client gets
+// 404 and starts again.
 func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id json.RawMessage, method string, initialize bool) {
 	// For initialize, every way out but a written result stops the process, unless the process is
 	// already ending or Send has armed its stop (stop says so), which keeps a crash logged as a crash.
@@ -516,6 +524,8 @@ func (s *session) request(w http.ResponseWriter, r *http.Request, msg []byte, id
 				unanswered()
 				return
 			}
+		case <-st.heard:
+			first.arrived()
 		case m := <-st.final:
 			answered := true
 			if initialize { // only here: parsing a large result just to relay it costs for nothing
@@ -765,12 +775,18 @@ func (s *session) end() {
 // route sends one upstream message to its stream: a response to the request waiting for it; a
 // notifications/progress to the request that sent its token; any other notification to the oldest
 // in-flight request; a request of the upstream's to the oldest one without an open question
-// (requestStream). With no request in flight, both go to the GET stream. The tokens are the client's
+// (requestStream). With no request in flight, both go to the GET stream. A ping is a request like any
+// other, unless the bridge answers it (BridgeConfig.AnswerPings). The tokens are the client's
 // own, and a session is one user's, so a token the upstream invents reaches no other user.
 func (s *session) route(msg []byte) {
 	env, err := mcpmessage.ParseEnvelope(msg)
 	if err != nil || env.Kind() == mcpmessage.KindInvalid {
 		s.log.Warn("upstream wrote a line that is not a JSON-RPC message", "reason", "invalid_upstream_message")
+		return
+	}
+	if s.answerPings && isPing(env) {
+		s.heard()
+		s.p.pong(env.ID)
 		return
 	}
 	s.mu.Lock()
@@ -805,7 +821,7 @@ func (s *session) route(msg []byte) {
 		case st.out <- msg:
 			// The client answers a ping by itself, so it says nothing of whose question comes next. The
 			// GET stream is no call's.
-			if env.Kind() == mcpmessage.KindRequest && env.Method != "ping" && st != s.getStream {
+			if env.Kind() == mcpmessage.KindRequest && !isPing(env) && st != s.getStream {
 				st.ask(env.ID)
 			}
 			s.mu.Unlock()
@@ -845,6 +861,21 @@ func (s *session) requestStream() *stream {
 	return s.posts[0]
 }
 
+// heard gives a ping the bridge answers the one effect it has on a request: as the first message of the
+// request it would have gone to, it ends that one's wait for its first answer (timeout.go), so a call
+// that works in silence is not timed out on an upstream that sends keep-alives.
+func (s *session) heard() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.posts) == 0 {
+		return
+	}
+	select {
+	case s.requestStream().heard <- struct{}{}:
+	default: // it has one to read already
+	}
+}
+
 // answered notes that the client answered the upstream's question id, whichever request carried it.
 func (s *session) answered(id json.RawMessage) {
 	key := idKey(id)
@@ -856,7 +887,8 @@ func (s *session) answered(id json.RawMessage) {
 }
 
 // undeliverable handles an upstream message no stream could take. A notification is dropped; a
-// request is answered at once with an error, so the upstream never waits on it.
+// request is answered at once with an error, so the upstream never waits on it, and a ping with its
+// empty result: an error could make an upstream that sends keep-alives exit (#1272).
 func (s *session) undeliverable(msg []byte, reason string) {
 	env, err := mcpmessage.ParseEnvelope(msg)
 	if err != nil {
@@ -864,6 +896,10 @@ func (s *session) undeliverable(msg []byte, reason string) {
 	}
 	if env.Kind() != mcpmessage.KindRequest {
 		s.log.Warn("upstream notification dropped", "reason", reason, "method", env.Method)
+		return
+	}
+	if isPing(env) {
+		s.p.pong(env.ID)
 		return
 	}
 	s.log.Warn("upstream request answered with an error: no client stream", "reason", reason, "method", env.Method)

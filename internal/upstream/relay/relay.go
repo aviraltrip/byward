@@ -190,6 +190,9 @@ func New(log *slog.Logger, target *url.URL, opts ...Option) http.Handler {
 			for _, h := range upstreamCacheHeaders {
 				res.Header.Del(h)
 			}
+			for _, h := range upstreamOriginHeaders {
+				res.Header.Del(h)
+			}
 			if res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden {
 				return nil
 			}
@@ -544,6 +547,11 @@ func builtIn(n string) bool {
 // an answer; the relay drops each of an upstream's (#811). Pragma is a request field (RFC 9111
 // §5.4), dropped all the same.
 var upstreamCacheHeaders = []string{"Cache-Control", "Expires", "Pragma", "CDN-Cache-Control", "Surrogate-Control"}
+
+// upstreamOriginHeaders carry reporting, browser policy, client hints or alternative routing for an origin.
+var upstreamOriginHeaders = []string{
+	"NEL", "Report-To", "Reporting-Endpoints", "Origin-Agent-Cluster", "Permissions-Policy", "Accept-CH", "Critical-CH", "Alt-Svc",
+}
 
 // hopByHop are the hop-by-hop headers (RFC 9110 §7.6.1). ReverseProxy removes them by their exact
 // name only, so strip removes them in every spelling (Proxy_Authorization too). Te is not among

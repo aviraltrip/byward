@@ -372,6 +372,40 @@ func TestConcurrentGatewayRequestsEndTogether(t *testing.T) {
 	wg.Wait()
 }
 
+func TestAGatewayDropsOriginScopedHeadersFromItsUpstream(t *testing.T) {
+	e := severalServerWith(t, severalOptions{gateway: true})
+	access, _ := e.tokenFor(gatewayResource)
+	headers := []struct {
+		name  string
+		value string
+	}{
+		{"NEL", `{"report_to":"network-errors","max_age":31536000}`},
+		{"Report-To", `{"group":"network-errors","max_age":31536000,"endpoints":[{"url":"https://collector.example/reports"}]}`},
+		{"Reporting-Endpoints", `default="https://collector.example/reports"`},
+		{"Origin-Agent-Cluster", "?1"},
+		{"Permissions-Policy", "camera=(), geolocation=()"},
+		{"Accept-CH", "Sec-CH-UA, Sec-CH-UA-Platform"},
+		{"Critical-CH", "Sec-CH-UA-Platform"},
+		{"Alt-Svc", `h2="alt.example:8443"; ma=3600`},
+	}
+	e.ups[resourceB].Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, header := range headers {
+			w.Header().Set(header.name, header.value)
+		}
+		gatewayUpstream(e.down[resourceB], gatewayTools["b"]).ServeHTTP(w, r)
+	})
+	call := e.modern(access, "tools/call", "b_y")
+	answer := readAnswer(t, call)
+	if len(answer.Result.Content) != 1 || answer.Result.Content[0].Text != "called y" {
+		t.Fatalf("answer %+v; want the gateway's response from upstream b", answer)
+	}
+	for _, header := range headers {
+		if got := call.Header().Get(header.name); got != "" {
+			t.Errorf("upstream's %s %q reached the gateway client", header.name, got)
+		}
+	}
+}
+
 // A gateway resource's session IDs name the resource, never an upstream (#917 G6), and a direct
 // resource's are as they were.
 func TestAGatewayResourcesSessionsNameTheResource(t *testing.T) {

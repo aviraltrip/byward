@@ -10,7 +10,8 @@ a new image.
    each one with breaking changes. Each release's GitHub release notes have the full detail.
 2. **Back up the store** and keep the backup until you no longer need to roll back. A release that
    migrates the schema can't be rolled back without it.
-   - SQLite: copy the state directory, without the restore counter ([state](state.md#backups)).
+   - SQLite: stop byward, then copy the state directory, without the restore counter
+     ([state](state.md#backups)). A copy made while byward runs can miss writes or be inconsistent.
    - PostgreSQL: `pg_dump`, or your database service's backups
      ([PostgreSQL](postgres.md#backup-and-restore)).
    - The keys, the static clients file and your settings are backed up separately
@@ -37,97 +38,108 @@ sign in again.
 ### Roll back
 
 - **Without a schema migration** between the two versions, start the older image again.
-- **With a migration**, restore the backup from step 2 first: an older byward refuses a schema that a
-  newer one migrated. On SQLite, byward detects the restore at the next start; on PostgreSQL, run
-  `byward store new-epoch --yes` after the restore ([PostgreSQL](postgres.md#backup-and-restore)).
+- **With a migration**, the backup from step 2 has to be restored: an older byward refuses a schema that a
+  newer one migrated. Keep this order:
+  1. **Stop every replica of the newer version, and wait until all are gone.** One that is running, or
+     restarts, after the restore migrates the database again, and the older version then fails at every start.
+  2. Restore the backup. On PostgreSQL, restore into an empty database.
+  3. Start the older version.
+  4. On PostgreSQL, run `byward store new-epoch --yes` ([PostgreSQL](postgres.md#backup-and-restore)). On
+     SQLite, byward detects the restore at its start.
+
   Users then sign in again and answer the consent page again, and revocations made since the backup
-  are lost ([restore detection](state.md#restore-detection)).
+  are lost ([restore detection](state.md#restore-detection)). The commands for the Helm chart on PostgreSQL
+  are [below](#roll-back-the-helm-chart-on-postgresql).
 - **Remove the settings the older version doesn't know.** byward refuses an unknown `BYWARD_`
-  variable at startup (`unknown setting BYWARD_…`).
+  variable at startup (`unknown setting BYWARD_…`). `helm rollback` brings back the older release's values.
 
-## v0.10: a client-denylist entry with a non-ASCII host stops startup
+### Roll back the Helm chart on PostgreSQL
 
-A `BYWARD_CLIENT_DENYLIST` entry that is a CIMD client ID whose host is not ASCII once
-percent-decoded, such as `https://b%C3%BCcher.example/client.json`, stops startup, and
-`byward check --offline` reports it (#1172). Write the host in its `xn--` form
-(`https://xn--bcher-kva.example/client.json`), which denies the same client: byward now refuses
-such a client ID before fetching it, so only the `xn--` form can still sign in.
+`byward` and `mcp` are the release and the namespace; [the names to replace](#v010-schema-migration-with-postgresql-stop-every-v09-replica-first)
+are those of the upgrade. First stop the newer version; the first command must list its pods:
 
-So does a client ID entry whose host holds a character no host name has, such as
-`https://*.example.com/client.json`: the denylist never read `*` as a wildcard, so the entry denied
-only a client ID with that literal `*`, which byward now refuses anyway. Remove it, or list the hosts it was meant for as host entries (`app.example.com`), which
-deny every app that returns to them.
+```sh
+kubectl -n mcp get pods -l app.kubernetes.io/instance=byward
+kubectl -n mcp scale deployment/byward --replicas=0 &&
+kubectl -n mcp wait --for=delete pod -l app.kubernetes.io/instance=byward --timeout=120s
+```
 
-## v0.10: a query or fragment in the upstream URL stops startup
+Go on only once the wait has succeeded. Restore the backup into an empty database, find the older version's
+revision with `helm history byward -n mcp`, then start it:
 
-An upstream URL with a query or a fragment, in `BYWARD_UPSTREAM_URL` or a resources file's
-`upstream-url` (a gateway's upstreams too), stops startup, and `byward check --offline` reports it
-(#1170). Earlier releases accepted it but never sent its query: the upstream got the client's query
-instead. Remove the query and fragment from the URL. If the upstream needs a fixed parameter, such
-as a read-only mode, set it in the upstream's own configuration, since any client can send a query
-to it through byward. Run `byward check --offline` with the new release's image before you switch.
+```sh
+helm rollback byward <revision> -n mcp --wait &&
+kubectl -n mcp exec deployment/byward -- byward store new-epoch --yes
+```
 
-## v0.10: an extra path inside a `:rw` extra path stops startup
+## v0.10: what applies to you
 
-With stdio isolation in effect, an entry of `BYWARD_STDIO_ISOLATION_PATHS` (or a resource's
-`stdio-isolation-paths`) that is a `:rw` entry or inside one stops startup, in every mode, and
-`byward check --offline` reports it, naming both entries (#1165). With `/srv/data:rw,/srv/data/models`,
-one upstream process could replace `/srv/data/models` with a symbolic link and the next process,
-another user's, would be allowed whatever the link points to. The `:rw` entry already allows reading
-everything inside it: drop the inner entry, or move the read-only directory beside the writable one
-and list both. A process whose extra path has since become a symbolic link now fails to start,
-naming the path, instead of being allowed the link's target.
+Back up the store in any case: v0.10 migrates its schema.
 
-## v0.10: a stdio command or script inside a `:rw` isolation path stops startup
+| If you | Read |
+|---|---|
+| use PostgreSQL | [stop every v0.9 replica first](#v010-schema-migration-with-postgresql-stop-every-v09-replica-first), [the pool's ping](#v010-the-postgresql-pool-pings-within-2-s) |
+| have an HTTP upstream | [X-Real-IP and similar headers](#v010-the-upstream-no-longer-gets-x-real-ip-and-similar-headers), [a query in its URL](#v010-a-query-or-fragment-in-the-upstream-url-stops-startup) |
+| have a stdio upstream | [file metadata](#v010-an-isolated-stdio-process-cannot-change-file-metadata) (`npx`, `uvx`), [nested](#v010-an-extra-path-inside-a-rw-extra-path-stops-startup) and [code](#v010-a-stdio-command-or-script-inside-a-rw-isolation-path-stops-startup) paths under `:rw` |
+| use gateway mode | [the version probe](#v010-a-gateway-upstream-that-answers-the-version-probe-with-401-or-403-is-unavailable) |
+| set `BYWARD_OIDC_SUBJECT_CLAIM` | [the refused claims](#v010-a-subject-claim-that-does-not-name-one-user-stops-startup) |
+| have an unusual path in `BYWARD_PUBLIC_URL` | [the public URL's path](#v010-a-public-url-whose-path-no-resource-can-have-stops-startup) |
+| pasted a client ID, claim, audience or resource name into a setting | [invisible characters](#v010-an-invisible-character-in-a-name-or-an-empty-query-in-a-url-stops-startup) |
+| set `BYWARD_CLIENT_DENYLIST` | [non-ASCII hosts](#v010-a-client-denylist-entry-with-a-non-ascii-host-stops-startup) |
+| run byward under a seccomp profile of your own | [the child subreaper](#v010-a-seccomp-profile-must-let-byward-become-a-child-subreaper) |
+| script the consent page | [the confirmation box](#v010-allow-needs-the-consent-pages-confirmation-box) |
+| alert on byward's records | [alerts and log searches](#v010-alerts-and-log-searches-to-check) |
 
-With Landlock available, a stdio command, or an argument that names code (an absolute path, a
-path relative to byward's working directory, or a `--flag=` value, or a relative command),
-inside any isolated upstream's `:rw` extra path stops startup, whatever the mode of the upstream
-that runs it, `off` included, and `byward check --offline` reports it,
-naming the command's path, or the argument by its position (the first after the program is argument
-1, never its text, which can be a token, #1255), why it is code and the setting that lists it read-write (#1198). An argument is
-code when it is executable or named as a script or module (`.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.py`, `.pyc`, `.pyz`, `.sh`, `.bash`, `.zsh`, `.rb`, `.pl`, `.php`, `.jar`, `.wasm`, `.dll`, `.tsx` or `.jsx`, in any case). This holds for any
-isolated upstream's `:rw` path, another resource's or a gateway upstream's included. With
-`/srv/shared:rw` and `node /srv/shared/tools/server.js`, one upstream process could rewrite
-`server.js` and the next process, another user's, would run it. Move the code to a path listed
-read-only, or to `/usr` or `/opt`, and keep `:rw` for data. A data file there, such as a database
-the server writes, still works, and so does a directory argument, such as a filesystem server's root.
+## v0.10: schema migration; with PostgreSQL, stop every v0.9 replica first
 
-## v0.10: a public URL whose path no resource can have stops startup
+**With PostgreSQL, stop every v0.9 replica before the first v0.10 replica starts: no rolling
+upgrade to v0.10.** byward is down from the moment they stop until a v0.10 replica is ready, so have v0.10's
+`check --offline` pass first (step 3). With the Helm chart on PostgreSQL, which rolls its replicas, scale the
+release to zero and wait until its pods are gone, then upgrade:
 
-`BYWARD_PUBLIC_URL`'s path is now held to the rules of a resources file's `path` (#1174): segments of
-letters, digits, `-`, `.`, `_` and `~`, with no `%`-escape, no empty, `.` or `..` segment, and not
-equal to or under a path byward serves itself (`/.well-known`, `/authorize`, `/token`, `/metrics` and
-the others the [resources file reference](../reference/settings.md#resources-file) lists). Some such
-paths never worked: `/token` made startup panic, `/{x}` answered 401 on every one-segment path, and `/a%2Fb` was
-served at `/a/b` while its metadata named `/a%2Fb`. A path such as `/mcp` needs no change; one with
-another character is refused too, such as `;` path parameters, even where it worked. If startup now
-refuses yours, choose a path of those characters, such as `/mcp`, and give clients the new URL: it is
-the resource they hold. The issuer and the IdP's redirect URI are built from the origin alone, so
-they stay. Run `byward check --offline` with the new release's image before you switch.
+```sh
+kubectl -n mcp get pods -l app.kubernetes.io/instance=byward
+kubectl -n mcp scale deployment/byward --replicas=0 &&
+kubectl -n mcp wait --for=delete pod -l app.kubernetes.io/instance=byward --timeout=120s &&
+helm upgrade byward oci://ghcr.io/byward-dev/charts/byward --version <new> -n mcp -f byward-values.yaml
+```
 
-## v0.10: Allow needs the consent page's confirmation box
+**Replace the names with yours, and check that the first command lists your v0.9 pods.** With a label that
+matches nothing, `kubectl wait` succeeds at once, and v0.10 starts while v0.9 still runs.
 
-Allow on the consent page needs the box "I want to allow … as me" ticked first (#1178). Users
-tick it; MCP clients are not affected. A script that drives the consent page, a browser test of
-your own say, ticks the box before Allow, or, if it posts the form itself, sends `confirm=yes` with
-`action=allow`: without it byward shows the page again and the sign-in never finishes
-([running byward](run-byward.md)).
+- **`mcp`** is the namespace.
+- **`byward` after `instance=` and after `helm upgrade`** is the release's name (`helm list -n mcp`).
+- **`deployment/byward`** is the Deployment. It has the release's name only if that contains `byward`; for any
+  other release it is `<release>-byward`, such as `deployment/acme-byward`.
+
+The upgrade starts as many replicas as your values give.
+
+SQLite goes from schema v11 to v12, and PostgreSQL from v8 to v9, on first start: both add the column
+`redeemed` to `grants`, so the cap on a user's grants counts sign-ins whose code was never redeemed
+apart (#1179). Every grant from before counts as redeemed. Back up the store first (step 2): a
+rollback to v0.9 needs that backup.
+
+Why no rolling upgrade: a v0.10 replica stores a new sign-in as unredeemed, and a v0.9 replica that
+then redeems its code extends the grant without marking it redeemed. The grant stays in the
+unredeemed pool, so 20 sign-ins its user starts afterwards, which a third-party page can start
+silently, end it: the user is signed out of a session in use.
 
 ## v0.10: the PostgreSQL pool pings within 2 s
 
 With the PostgreSQL store, the pool now drops a connection that does not answer its ping within 2
 seconds (`pool_ping_timeout`, unless the connection string sets one), so a failover's silent
 connections no longer keep the revocation list stale (#1180). A database whose ping takes 2 seconds
-or more now fails every store call, and byward fails at startup, where v0.9 ran slowly. If yours is
-that slow, set `pool_ping_timeout` in the connection string to a longer duration, or to `-1s` for
-none ([PostgreSQL](postgres.md)).
+or more now fails every store call, where v0.9 ran slowly: byward fails at startup, and a running byward's
+requests fail for as long as the database is that slow. If yours can be, set `pool_ping_timeout` in the
+connection string to a longer duration, or to a negative one, such as `-1s`, for none
+([PostgreSQL](postgres.md)). `0`, which meant none on v0.9, now means the 2 seconds.
+`byward check --offline` connects to no database, so it can't report this.
 
-The replica's background store calls are bounded too: each revocation list sync ends at 5 seconds.
-A store whose revocation reads steadily took 5 to 30 seconds kept the list fresh on v0.9; it now
-fails at startup if a read takes 10 seconds or more (the first sync's bound, as before), and
-otherwise starts and then refuses every access token once the list is 30 seconds old. Both fail
-closed: speed up the database, or its network path, before upgrading.
+The replica's background store calls are bounded too: each revocation list sync ends at 5 seconds,
+and starting a new epoch after a restored database at 30.
+A store whose revocation reads steadily take 5 to 10 seconds kept the list fresh on v0.9. It now starts, and
+then refuses every access token once the list is 30 seconds old: speed up the database, or its network
+path, before upgrading. One that takes longer than 10 seconds fails at startup, as on v0.9.
 
 ## v0.10: the upstream no longer gets X-Real-IP and similar headers
 
@@ -145,20 +157,154 @@ headers back. If you listed one of them in `BYWARD_UPSTREAM_STRIP_HEADERS`, bywa
 entry changes nothing: remove it. One that you named as the assertion, credential or On-Behalf-Of
 header still carries byward's value.
 
-## v0.10: schema migration
+**In the other direction,** a browser client no longer gets an HTTP upstream's own `Permissions-Policy`,
+`Alt-Svc`, `Accept-CH`, `Critical-CH`, `Origin-Agent-Cluster`, `NEL`, `Report-To` or `Reporting-Endpoints` header
+(#1203), nor its `Clear-Site-Data` (#1175): each acts on byward's whole origin. No setting brings them back; if you need one there, set it at the
+ingress in front of byward.
 
-No breaking change. SQLite goes from schema v11 to v12, and PostgreSQL from v8 to v9, on first
-start: both add the column `redeemed` to `grants`, so the cap on a user's grants counts sign-ins
-whose code was never redeemed apart (#1179). Every grant from before counts as redeemed. Back up the
-store first (step 2): a rollback to v0.9 needs that backup.
+## v0.10: an isolated stdio process cannot change file metadata
 
-**With PostgreSQL, stop every v0.9 replica before the first v0.10 replica starts: no rolling
-upgrade to v0.10.** A v0.10 replica stores a new sign-in as unredeemed, and a v0.9 replica that
-then redeems its code extends the grant without marking it redeemed. The grant stays in the
-unredeemed pool, so 20 sign-ins its user starts afterwards, which a third-party page can start
-silently, end it: the user is signed out of a session in use. The replicas' downtime is one restart.
-With the Helm chart on PostgreSQL, which rolls its replicas, scale the release to zero first
-(`kubectl -n mcp scale deployment/byward --replicas=0`), then `helm upgrade`.
+Under stdio isolation (`BYWARD_STDIO_ISOLATION` `auto` with Landlock, or `on`), a seccomp filter
+refuses every change to a file's mode, owner, times and extended attributes with "operation not
+permitted" (#1183). A server installed at each start fails, as its install changes metadata:
+
+- `npx -y <package>` stops with `npm error code ECOMPROMISED` and `npm error Lock compromised`;
+- `uvx <package>` stops with `Operation not permitted (os error 1)`.
+
+Startup and `doctor` warn when an isolated command runs `npx` or `uvx`. Install the server in the
+image and run it directly, as the [stdio guide](stdio-upstream.md#6-container-image) shows:
+`npm install -g <package>@<version>`, `uv tool install <package>==<version>` (or `uv pip install`),
+or `go build`, then set the command to the installed program. A server that changes the metadata of
+its own files while it runs, or uses io_uring, gets the same error, in `{session_dir}` too. Measured on Linux 7.0:
+
+| Fails | Works |
+|---|---|
+| `git init`, `git clone` ("chmod on …/config.lock failed") | `git config --file`; reading a repository |
+| `python -m venv`; `shutil.copy`, `copy2`, `copytree`; `os.chmod`, `os.utime` | `shutil.copyfile`; `pathlib.Path.touch` |
+| Node's `fs.copyFile`, `fs.cp`, `fs.utimes`, `fs.chmod` | `fs.writeFile` with a `mode`, `fs.rename`, `fs.mkdtemp` |
+| `cp -p`, `cp -a`, `tar -x`, `touch` of an existing file, `chmod` | `cp`, `mkdir`, `mv`, `sed -i`, writes |
+
+Try your server with v0.10 before you upgrade. A 32-bit or x32 program is killed at its first system
+call. If the container's seccomp profile refuses the `seccomp` system call and the setting below is not
+`allow`, `BYWARD_STDIO_ISOLATION=on` stops startup, and under `auto` byward starts but no upstream process
+can: startup warns and `doctor` fails. Docker's default profile allows the call.
+
+Build what the server needs, such as a venv or a clone, into the image. Where it must change file
+metadata while it runs, set `BYWARD_STDIO_ISOLATION_FILE_METADATA=allow`, per resource or gateway upstream
+in a resources file (with isolation `off` it stops startup, as there is nothing to allow). Its processes stay
+isolated by Landlock, but can then change the mode and times of
+byward's key and secret files and of other users' session directories
+([what that means](stdio-upstream.md#7-isolate-processes-from-each-other-and-from-byward)).
+
+## v0.10: an extra path inside a `:rw` extra path stops startup
+
+With stdio isolation in effect (`auto` with Landlock, or `on`), an entry of `BYWARD_STDIO_ISOLATION_PATHS` (or a resource's
+`stdio-isolation-paths`) that is a `:rw` entry or inside one stops startup, and
+`byward check --offline` reports it, naming both entries (#1165). With `/srv/data:rw,/srv/data/models`,
+one upstream process could replace `/srv/data/models` with a symbolic link and the next process,
+another user's, would be allowed whatever the link points to. The `:rw` entry already allows reading
+everything inside it: drop the inner entry, or move the read-only directory beside the writable one
+and list both. A process whose extra path has since become a symbolic link now fails to start,
+naming the path, instead of being allowed the link's target.
+
+## v0.10: a stdio command or script inside a `:rw` isolation path stops startup
+
+With Landlock available, a stdio command or script inside any isolated upstream's `:rw` extra path
+stops startup, and `byward check --offline` reports it, naming the command's path, or
+the argument by its position (the first after the program is argument 1, never its text, which can be a
+token, #1255), why it is code and the setting that lists it read-write (#1198). With `/srv/shared:rw` and `node /srv/shared/tools/server.js`,
+one upstream process could rewrite `server.js` and the next process, another user's, would run it.
+
+- **What counts as code:** the command itself, and an argument that is executable or named as a script
+  or module: `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.cts`, `.tsx`, `.jsx`, `.py`, `.pyc`, `.pyz`, `.sh`,
+  `.bash`, `.zsh`, `.rb`, `.pl`, `.php`, `.jar`, `.wasm` or `.dll`, in any case.
+- **How it may be written:** an absolute path, a path relative to byward's working directory, or a
+  `--flag=` value.
+- **Which upstreams:** every one, those with isolation `off` included, and against any isolated
+  upstream's `:rw` path, another resource's or a gateway upstream's too.
+
+Move the code to a path listed read-only, or to `/usr` or `/opt`, and keep `:rw` for data. A data file
+there, such as a database the server writes, still works, and so does a directory argument, such as a
+filesystem server's root.
+
+## v0.10: a gateway upstream that answers the version probe with 401 or 403 is unavailable
+
+Only for [gateway mode](gateway.md), a preview since v0.9. byward asks each upstream with
+`server/discover` which MCP version it speaks. v0.9 took a 401 or 403 for a 2025-11-25 server's
+answer, and sent the client's query with it. v0.10 takes a 401 or 403 for no answer, and sends no
+query (#1205). An upstream that always answers so worked on v0.9 and is now left out of every list, and
+its calls are answered as unavailable. `byward check --offline` can't report it, since it asks no upstream.
+
+- **Something before the upstream refuses `server/discover`,** such as an API gateway or a firewall
+  that allows only the methods it knows: let the method through, or have it answered 400, 404 or 405,
+  which byward reads as a 2025-11-25 server.
+- **The upstream takes its key from the client's query,** and answers 401 or 403 without it: have it
+  take the key in a header, and configure that as its [upstream credential](upstream-credential.md).
+  The key is then byward's, one for every user.
+
+To find out before you switch, send the upstream byward's own probe, from where byward runs, with the
+upstream's URL and the credential byward sends it (leave out that header if there is none):
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' https://upstream.example.com/mcp \
+  -H 'Authorization: Bearer <the upstream credential>' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"byward-gateway","version":"1"}}}}'
+```
+
+`200`, `400`, `404` or `405` is fine; `401` or `403` means the upstream is affected. That holds only for an
+upstream that checks nothing else: one that checks byward's
+[identity assertion](../reference/identity-assertion.md) or a user's On-Behalf-Of token answers this command
+`401` because it carries neither, and byward's probe carries both. Try such an upstream with v0.10 itself.
+
+## v0.10: a subject claim that does not name one user stops startup
+
+`BYWARD_OIDC_SUBJECT_CLAIM` set to one of these stops startup, and `byward check --offline` reports it:
+
+| Claim | What it did |
+|---|---|
+| `nonce`, `jti`, `at_hash` and others of the sign-in itself: `acr`, `sid`, `c_hash` (#1106) | with `nonce`, `jti` or `at_hash`, a user had a new identity, and lost their grants, at each sign-in |
+| `exp`, `iat`, `nbf`, `auth_time`, `amr` (#1106) | not a string: nobody could sign in |
+| `iss`, `aud`, `azp` (#1106) | every user of the IdP was one user (an `aud` sent as a list let nobody sign in) |
+| `hd` (a Google Workspace domain), `tid` (an Entra tenant), `org_id` or `org_name` (an Auth0 Organization), `organization` (a Keycloak one) (#1256) | every user of that domain, tenant or organization was one user, sharing grants, consent and stdio processes |
+
+Set it back to `sub`, the default, or to the claim your IdP identifies each user by, such as Entra's
+`oid`. Users keyed by the old claim sign in again under the new one.
+
+**Access tokens already issued** keep the old user key until they expire, within an hour. To end them
+within seconds, run `byward revoke-user` with the old claim's value, such as the domain, once the
+setting is changed ([revoke access](revoke-access.md#one-user)).
+
+To admit only one organization's users:
+- **Google Workspace:** `BYWARD_GATE_HOSTED_DOMAINS` with `BYWARD_IDP=google` ([access gate](access-gate.md)).
+- **Entra:** the issuer of a single tenant already limits sign-in to that tenant, or use
+  `BYWARD_IDP=entra`. `BYWARD_GATE_TENANTS` works only with `BYWARD_IDP=entra`.
+
+## v0.10: a public URL whose path no resource can have stops startup
+
+`BYWARD_PUBLIC_URL`'s path is now held to the rules of a resources file's `path` (#1174): segments of
+letters, digits, `-`, `.`, `_` and `~`, with no `%`-escape, no empty, `.` or `..` segment, and not
+equal to or under a path byward serves itself (`/.well-known`, `/authorize`, `/token`, `/metrics` and
+the others the [resources file reference](../reference/settings.md#resources-file) lists). Some such
+paths never worked: `/token` made startup panic, `/{x}` answered 401 on every one-segment path, and `/a%2Fb` was
+served at `/a/b` while its metadata named `/a%2Fb`. A path such as `/mcp` needs no change.
+**Others worked on v0.9 and are refused too:** one with another character, such as `/mcp;v=1`, `/mcp:1` or
+`/@team/mcp`, and one byward keeps for itself, such as `/metrics`, `/doctor/x` or `/assets/mcp`. If startup now
+refuses yours, choose a path of those characters, such as `/mcp`, and give clients the new URL: it is
+the resource they hold. The issuer and the IdP's redirect URI are built from the origin alone, so
+they stay.
+
+## v0.10: a query or fragment in the upstream URL stops startup
+
+An upstream URL with a query or a fragment, in `BYWARD_UPSTREAM_URL` or a resources file's
+`upstream-url` (a gateway's upstreams too), stops startup, and `byward check --offline` reports it
+(#1170). Earlier releases accepted it but never sent its query: the upstream got the client's query
+instead. Remove the query and fragment from the URL. If the upstream needs a fixed parameter, such
+as a read-only mode, set it in the upstream's own configuration, since any client can send a query
+to it through byward.
 
 ## v0.10: an invisible character in a name, or an empty query in a URL, stops startup
 
@@ -174,73 +320,62 @@ still accepted.
 
 `BYWARD_PUBLIC_URL` and `BYWARD_UPSTREAM_URL`, or a resources file's `upstream-url`, that end in a bare
 `?` or `#` stop startup too: remove it. If clients were set up with the public URL with its `?`, give
-them the URL without it. Run `byward check --offline` with the new release's image before you switch.
+them the URL without it.
 
-## v0.10: a subject claim of the sign-in itself stops startup
+## v0.10: a client-denylist entry with a non-ASCII host stops startup
 
-`BYWARD_OIDC_SUBJECT_CLAIM` set to a claim about the sign-in rather than the user (`iss`, `aud`,
-`azp`, `exp`, `iat`, `nbf`, `jti`, `nonce`, `auth_time`, `acr`, `amr`, `sid`, `at_hash` or `c_hash`)
-stops startup, and `byward check --offline` reports it (#1106), as the roles and groups claims
-already did. Such a claim never identified a user: with `nonce`, `jti` or `at_hash` a user had a new
-identity, and lost their grants, at each sign-in; with `exp`, `iat`, `nbf`, `auth_time` or `amr`,
-which are not strings, nobody could sign in; with `iss`, `aud` or `azp` every user of the IdP was
-one user (an `aud` sent as a list let nobody sign in). Set it back to `sub`, the default, or to the
-claim your IdP identifies each user by, such as Entra's `oid`. Users keyed by the old claim sign in
-again under the new one. An access token already issued keeps the old user key until it expires,
-within an hour; `byward revoke-user` with the old claim's value, run once the setting is changed,
-ends it within seconds ([revoke access](revoke-access.md#one-user)). Run `byward check --offline`
-with the new release's image before you switch.
+A `BYWARD_CLIENT_DENYLIST` entry that is a CIMD client ID whose host is not ASCII once
+percent-decoded, such as `https://b%C3%BCcher.example/client.json`, stops startup, and
+`byward check --offline` reports it (#1172). Write the host in its `xn--` form
+(`https://xn--bcher-kva.example/client.json`), which denies the same client: byward now refuses
+such a client ID before fetching it, so only the `xn--` form can still sign in.
 
-## v0.10: a subject claim that many users share stops startup
+So does a client ID entry whose host holds a character no host name has, such as
+`https://*.example.com/client.json`: the denylist never read `*` as a wildcard, so the entry denied
+only a client ID with that literal `*`, which byward now refuses anyway. Remove it, or list the hosts it was meant for as host entries (`app.example.com`), which
+deny every app that returns to them.
 
-`BYWARD_OIDC_SUBJECT_CLAIM` set to `hd` (a Google Workspace domain), `tid` (an Entra tenant),
-`org_id` or `org_name` (an Auth0 Organization), or `organization` (a Keycloak one) stops startup,
-and `byward check --offline` reports it (#1256). Every user of that domain, tenant or organization
-was one user, sharing grants, consent and stdio processes. Set it back to `sub`, the default. Users
-sign in again under the new claim.
+## v0.10: Allow needs the consent page's confirmation box
 
-**Access tokens already issued** keep the shared user key until they expire, within an hour. To end
-them within seconds, run `byward revoke-user` with the shared value, such as the domain, once the
-setting is changed ([revoke access](revoke-access.md#one-user)).
+Allow on the consent page needs the box "I want to allow … as me" ticked first (#1178). Users
+tick it; MCP clients are not affected. A script that drives the consent page, a browser test of
+your own say, ticks the box before Allow, or, if it posts the form itself, sends `confirm=yes` with
+`action=allow`: without it byward shows the page again and the sign-in never finishes
+([running byward](run-byward.md)).
 
-To admit only one organization's users:
-- **Google Workspace:** `BYWARD_GATE_HOSTED_DOMAINS` with `BYWARD_IDP=google` ([access gate](access-gate.md)).
-- **Entra:** the issuer of a single tenant already limits sign-in to that tenant, or use
-  `BYWARD_IDP=entra`. `BYWARD_GATE_TENANTS` works only with `BYWARD_IDP=entra`.
+## v0.10: a seccomp profile must let byward become a child subreaper
 
-Run `byward check --offline` with the new release's image before you switch.
+Only for a container seccomp profile of your own that allows `prctl` for listed options. On Linux byward
+now calls `prctl(PR_SET_CHILD_SUBREAPER)` before anything else, for every command and with an HTTP upstream too
+(#1183), and exits with `cannot make byward a child subreaper` when that is refused. Allow the option beside
+`PR_SET_DUMPABLE`, which v0.9 already needed. `byward check --offline` exits the same way, so run it under
+the same profile.
 
-## v0.10: an isolated stdio process cannot change file metadata
+## v0.10: alerts and log searches to check
 
-Under stdio isolation (`BYWARD_STDIO_ISOLATION` `auto` with Landlock, or `on`), a seccomp filter
-refuses every change to a file's mode, owner, times and extended attributes with "operation not
-permitted" (#1183). A server installed at each start fails, as its install changes metadata:
+Nothing stops, but these records change, some in a field you may already alert on or compute a success rate
+from ([observability](../reference/observability.md)):
 
-- `npx -y <package>` stops with `npm error code ECOMPROMISED` and `npm error Lock compromised`;
-- `uvx <package>` stops with `Operation not permitted (os error 1)`.
-
-Startup and `doctor` warn when an isolated command runs `npx` or `uvx`. Install the server in the
-image and run it directly, as the [stdio guide](stdio-upstream.md#6-container-image) shows:
-`npm install -g <package>@<version>`, `uv tool install <package>==<version>` (or `uv pip install`),
-or `go build`, then set the command to the installed program. A server that changes the metadata of
-its own files while it runs gets the same error, in `{session_dir}` too. Measured on Linux 7.0:
-
-| Fails | Works |
-|---|---|
-| `git init`, `git clone` ("chmod on …/config.lock failed") | `git config --file`; reading a repository |
-| `python -m venv`; `shutil.copy`, `copy2`, `copytree`; `os.chmod`, `os.utime` | `shutil.copyfile`; `pathlib.Path.touch` |
-| Node's `fs.copyFile`, `fs.cp`, `fs.utimes`, `fs.chmod` | `fs.writeFile` with a `mode`, `fs.rename`, `fs.mkdtemp` |
-| `cp -p`, `cp -a`, `tar -x`, `touch` of an existing file, `chmod` | `cp`, `mkdir`, `mv`, `sed -i`, writes |
-
-Try your server with v0.10 before you upgrade. A 32-bit or x32 program is killed at its first system
-call. If the container's seccomp profile refuses the `seccomp` system call, no process can start
-unless the setting below is `allow`, and startup and `doctor` say so.
-
-Build what the server needs, such as a venv or a clone, into the image. Where it must change file
-metadata while it runs, set `BYWARD_STDIO_ISOLATION_FILE_METADATA=allow`, per resource or gateway upstream
-in a resources file: its processes stay isolated by Landlock, but can then change the mode and times of
-byward's key and secret files and of other users' session directories
-([what that means](stdio-upstream.md#7-isolate-processes-from-each-other-and-from-byward)).
+- **`upstream_omitted` and `byward_gateway_upstream_omitted_total`** have the reason `busy` for an
+  upstream byward's own cap refused, which was `unavailable` (#1053).
+- **`mcp_request_handled`** is a failure, with a reason that starts with `request_state_`, for a
+  gateway call whose `requestState` resumes nothing. It was a success (#1184).
+- **`mcp_request_handled`** is a failure, in direct and gateway mode, for a request byward answers because
+  the upstream did not. Its reason is `upstream_refused`, `upstream_timeout`, `upstream_exited`,
+  `downstream_token_refused`, or for a gateway call `upstream_unavailable` or `busy`. It was a success,
+  mostly over HTTP 200, so an alert on failures can fire more often (#1252, #1261).
+- **`byward_upstream_refusals_total`,** its `upstream refused the request` log line and
+  `downstream_token_refused` can repeat without a client's request. A gateway resource now asks a 2025-11-25
+  upstream that refuses its `GET` again, up to 30 s apart, while the session lasts. The rule
+  `BywardUpstreamRefusing` can fire for that ([upstream refusals](respond-to-alerts.md#upstream-refusals), #1238).
+- **`authorization_refused`** has the new reason `unconfirmed`: Allow without the consent page's box ticked. The
+  page is shown again, so a user who then ticks it still signs in (#1178).
+- **`grant_revoked` with reason `grant_cap`,** and `byward_grants_evicted_total`, now also count sign-ins nobody
+  redeemed, ended by their cap of 20 (#1179).
+- **`tool_hidden`, `tool_name_long`, `prompt_hidden` and `resource_hidden`** stop after the first 1000
+  names of a gateway resource on each replica, and one more (#1169).
+- **`stdio upstream processes are isolated with Landlock (ABI N)`**, the start line, goes on to name
+  the seccomp filter (#1183).
 
 ## v0.9.1: an http:// OTLP endpoint that asks for TLS stops startup
 
@@ -292,7 +427,7 @@ To roll back, give the resource its single `upstream-url` again in place of `ups
 the same path), or remove the resources file as the
 [v0.7 section](#v07-several-mcp-servers-from-one-byward) says.
 
-## Sealing keys derived per purpose: every user signs in again once
+## v0.9: sealing keys derived per purpose: every user signs in again once
 
 From v0.9, each sealing key derives one key per purpose, and each token, code and cookie is sealed
 and opened with its purpose's key only (#938, #985). Nothing to set and no new keys. Nothing that
@@ -310,7 +445,7 @@ v0.8 sealed opens in v0.9, and nothing v0.9 sealed opens in v0.8:
   Upgrade every replica at once, or expect failures until the last one is upgraded.
 - **A rollback to v0.8 signs everyone out again**, for the same reason.
 
-## Static client IDs without `+`, `%` or `:` for a client with a secret
+## v0.9: static client IDs without `+`, `%` or `:` for a client with a secret
 
 A static client with a secret (`client_secret_basic` or `client_secret_post`) whose `client_id`
 holds `+`, `%` or `:` stops startup, and `byward check --offline` reports it (#1005). Some clients
@@ -318,7 +453,7 @@ send HTTP Basic without form-encoding it, so such an ID would read as another on
 a secret is not affected. Rename the client in the static clients file and in the client's own configuration
 together; its users sign in again, because tokens name the old ID.
 
-## No resource path under `/doctor`
+## v0.9: no resource path under `/doctor`
 
 A resource whose `path` is `/doctor` or under it stops startup, and `byward check --offline` reports
 it (#1004): the internal listener serves `/doctor/hidden-names` for `byward doctor`, and byward keeps
